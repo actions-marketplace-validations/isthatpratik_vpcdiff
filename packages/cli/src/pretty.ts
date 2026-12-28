@@ -1,11 +1,12 @@
 // The human report for a terminal: the verdict first, in plain words, then only the hops
 // that differ. Used when stdout is a terminal; CI logs and pipes keep the stable plain
 // text from render.ts. Colors come from picocolors and follow NO_COLOR and FORCE_COLOR.
-import type { Path, Result } from "@vpcdiff/engine";
-import { changeWords, planVerdict, portLabel, verdictOf, type Tone } from "@vpcdiff/engine/explain";
+import { transportWeakened, type Path, type Result } from "@vpcdiff/engine";
+import { changeWords, driftLine, driftReverted, planVerdict, portLabel, transportLine, verdictOf, type Tone } from "@vpcdiff/engine/explain";
 import { isInternet, lanesOf, rowsDiffer, type CellState } from "@vpcdiff/engine/lanes";
 import type pc from "picocolors";
-import { visiblePaths, type RenderOptions } from "./render.ts";
+import { visiblePaths, waivedLine, type RenderOptions } from "./render.ts";
+import { waiverFor } from "./waivers.ts";
 
 /** The picocolors formatters; `pc.createColors(false)` gives plain text. */
 export type Colors = ReturnType<typeof pc.createColors>;
@@ -90,7 +91,15 @@ export function renderPretty(c: Colors, result: Result, opts: RenderOptions & { 
   if (!paths.length) {
     lines.push("", result.paths.length ? `${c.green("✓")} No path changes. ${c.dim(`(${result.paths.length} checked; --all lists them)`)}` : `${c.green("✓")} No security group opens a port to a public address, so there is no path from the internet to check.`);
   }
-  for (const p of paths) lines.push("", ...prettyPath(c, p));
+  for (const p of paths) {
+    lines.push("", ...prettyPath(c, p));
+    const tls = transportLine(p);
+    if (tls) lines.push(`  ${transportWeakened(p) ? c.yellow(`⚠ ${tls}`) : c.dim(tls)}`);
+    const drift = driftLine(p);
+    if (drift) lines.push(`  ${driftReverted(p) ? c.yellow(`⚠ ${drift}`) : c.dim(drift)}`);
+    const w = waiverFor(opts.waivers, p);
+    if (w) lines.push(`  ${c.dim(`✓ ${waivedLine(w)}`)}`);
+  }
   if (result.notes.length) {
     lines.push("", c.dim(`Not modeled yet (${result.notes.length}):`));
     for (const n of result.notes) lines.push(`  ${c.dim("·")} ${n.resource} ${c.dim(`— ${n.message}`)}`);

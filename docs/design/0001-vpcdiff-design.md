@@ -123,6 +123,17 @@ through the VPC's internet gateway by longest prefix match.
 The change is `added`, `removed`, `changed` (both allowed, different sources), `unchanged`,
 or `unknown` (either side unknown).
 
+**Transport, per path to a load balancer:** the listener on the path's port, its protocol
+and security policy, and whether its key exchange is hybrid post-quantum, classical, not
+encrypted, or not terminated at the load balancer, before and after. It never changes the
+verdict ([ADR 0012](../adr/0012-transport-security.md), [spec](../semantics/transport.md)).
+
+**Outbound paths, from an instance or ECS service to the internet:** the source's egress
+rules, its subnet NACL both ways, its route, and then an internet gateway (the source needs
+a public address) or a public NAT gateway (its subnet NACL and route). `sources` holds the
+public destinations. The default gate does not fail on them; `changed` does
+([ADR 0013](../adr/0013-egress-paths.md), [spec](../semantics/egress.md)).
+
 ## 6. Pipeline
 
 ```
@@ -154,6 +165,8 @@ plan.json
    because Terraform never deletes the real object. With `create_before_destroy` (`["create", "delete"]`) there is
    no gap, so those are not listed. The CLI, the Action, and the viewer show these paths
    even when reachability does not change.
+   A path that a change outside Terraform opened or closed (the plan's `resource_drift`)
+   gets `drift`: the outcome in the state Terraform saved before refresh (ADR 0014).
 4. **Graph layout.** Fixed: one row per hop, before and after as two columns
    ([ADR 0005](../adr/0005-viewer-stack.md)).
 

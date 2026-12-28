@@ -20,6 +20,22 @@ inputs:
     description: "Also list unchanged paths."
     required: false
     default: "false"
+  egress:
+    description: "Also check paths from instances and ECS services to the internet (outbound). They fail the check only with fail-on changed or stricter."
+    required: false
+    default: "false"
+  waivers:
+    description: "Path to a waivers file (JSON): paths the team accepts, each with reason, owner, and expiry date. Waived paths are marked and do not fail the step. Put the file under CODEOWNERS."
+    required: false
+    default: ""
+  sarif:
+    description: "Also write the report as SARIF to this path, for github/codeql-action/upload-sarif (code scanning). Empty: no file."
+    required: false
+    default: ""
+  source-dir:
+    description: "Directory where Terraform ran, relative to the workspace. SARIF results point at the resource blocks in its .tf files and in local modules."
+    required: false
+    default: "."
   github-token:
     description: "Token used to write the pull request comment. Needs `pull-requests: write`."
     required: false
@@ -35,6 +51,8 @@ outputs:
     description: "Number of paths the engine cannot decide."
   unchanged:
     description: "Number of paths that do not change."
+  result:
+    description: "pass, fail (a decided path fails fail-on), or undecided (only paths vpcdiff cannot decide fail it). The step fails for both fail and undecided."
 runs:
   using: node24
   main: packages/action/dist/index.mjs

@@ -21,6 +21,8 @@ export type HopKind =
   | "target-nacl-outbound"
   | "source-nacl-inbound"
   | "target-route"
+  // Paths to the internet (docs/semantics/egress.md, ADR 0013).
+  | "nat-gateway"
   // Google Cloud (docs/semantics/gcp.md, ADR 0011).
   | "firewall"
   // Azure (docs/semantics/azure.md): the subnet's and the interface's network security groups.
@@ -54,10 +56,15 @@ export interface Outcome {
 
 export interface Path {
   id: string;
-  /** "internet", or the address of the source endpoint for a path inside the VPC. */
+  /** "internet", or the address of the source endpoint (a path inside the VPC, or an outbound path). */
   from: string;
   /** Resource type of the source endpoint. Absent for internet paths. */
   fromType?: string;
+  /**
+   * "outbound" for a path from an endpoint to the internet (ADR 0013): `to` is "internet",
+   * and `sources` in each outcome holds the public destinations. Absent for other paths.
+   */
+  direction?: "outbound";
   /** "ipv6" for an IPv6 path from the internet; absent for IPv4. */
   family?: "ipv6";
   /** The cloud: "gcp" or "azure". Absent for AWS (ADR 0011). */
@@ -70,11 +77,37 @@ export interface Path {
   before: Outcome;
   after: Outcome;
   /**
+   * The outcome in the state Terraform saved before refresh, when a change made outside
+   * Terraform makes it differ from `before` (ADR 0014, docs/semantics/drift.md). Absent
+   * when there is no such change.
+   */
+  drift?: { verdict: Verdict; sources: string[] };
+  /**
    * For a path allowed before and after: resources on it that the plan replaces by
    * deleting the old object before creating the new one. Traffic can drop during the
    * apply. Absent when there are none.
    */
   outageRisk?: string[];
+  /**
+   * For an internet path to a load balancer: the listener on the path's port on each side.
+   * Never changes the verdict. Absent when neither side has a listener on the port.
+   */
+  transport?: { before?: Transport; after?: Transport };
+}
+
+/** How a load balancer listener protects the connection (docs/semantics/transport.md, ADR 0012). */
+export interface Transport {
+  /** Terraform address of the listener. */
+  listener: string;
+  /** Listener protocol, upper case: HTTPS, TLS, HTTP, TCP, UDP, TCP_UDP. */
+  protocol: string;
+  /** The security policy, or "" when the listener has none. */
+  policy: string;
+  keyExchange: "hybrid-pq" | "classical" | "none" | "not-terminated" | "unknown";
+  /** One sentence that says why. */
+  reason: string;
+  /** AWS documentation for the rule. */
+  doc: string;
 }
 
 export interface Note {

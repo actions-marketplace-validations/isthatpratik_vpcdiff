@@ -3,7 +3,7 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@10.12.4",
+  "packageManager": "pnpm@10.34.10",
   "engines": {
     "node": ">=24"
   },
@@ -16,16 +16,17 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.4",
     "esbuild": "^0.28.2",
-    "eslint": "^10.14.0",
+    "eslint": "^10.16.0",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.72.1",
-    "vitest": "^5.1.0"
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
   },
   "pnpm": {
     "overrides": {
-      "minimatch": ">=11.0.1"
+      "minimatch": ">=11.0.10",
+      "cross-spawn": ">=7.1.1"
     }
   }
 }

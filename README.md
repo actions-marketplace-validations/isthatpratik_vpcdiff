@@ -45,7 +45,7 @@ plan anywhere.
   <img alt="The vpcdiff viewer on a plan that opens PostgreSQL to the internet: the plan verdict, the path, the security group rule that decided it, what to do, and the hops before and after" src="docs/assets/viewer.png" width="100%">
 </p>
 
-> **Status:** [v0.3.2](https://github.com/isthatpratik/vpcdiff/releases/tag/v0.3.2) checks
+> **Status:** [v0.5.1](https://github.com/isthatpratik/vpcdiff/releases/tag/v0.5.1) checks
 > AWS paths from the internet (IPv4 and IPv6) and paths inside the VPC, including across VPC
 > peering and transit gateways, for instances, databases, Aurora, ECS services, and load
 > balancers; and paths from the internet to Google Cloud VMs and Cloud SQL, and to Azure VMs
@@ -54,9 +54,21 @@ plan anywhere.
 
 ## GitHub Action
 
+Fastest setup, in the repository root:
+
+```sh
+npx vpcdiff init --dir infra   # the folder with your Terraform; add --egress for outbound paths
+```
+
+It writes `.github/workflows/vpcdiff.yml`: on each pull request that changes Terraform
+files, plan, run vpcdiff, comment, and send findings to code scanning. Every action in it
+is pinned to a commit SHA, the job has least-privilege permissions, and it stores no
+credentials: add your cloud's OIDC login where the comment says. Or write the steps
+yourself:
+
 ```yaml
 - run: terraform show -json tfplan > plan.json
-- uses: isthatpratik/vpcdiff@v0.3.2
+- uses: isthatpratik/vpcdiff@v0.5.1
   with:
     plan: plan.json
     # fail-on: added   # added | changed | unknown | never
@@ -67,6 +79,21 @@ plan anywhere.
 It comments on the pull request, writes the report to the job summary, and fails the
 check when the plan opens a path. Full setup: [`packages/action`](packages/action/README.md).
 Listed on the [GitHub Marketplace](https://github.com/marketplace/actions/vpcdiff).
+
+To see findings in GitHub code scanning, with each one on the `resource` block that decides
+it, write SARIF and upload it:
+
+```yaml
+- uses: isthatpratik/vpcdiff@v0.5.1
+  with:
+    plan: plan.json
+    sarif: vpcdiff.sarif
+    source-dir: infra   # where Terraform ran
+- uses: github/codeql-action/upload-sarif@v4
+  if: always()
+  with:
+    sarif_file: vpcdiff.sarif
+```
 
 ## Quick start (CLI)
 
@@ -131,18 +158,88 @@ ADDED     internet -> aws_instance.db  tcp/5432
     ...
 ```
 
-Options: `--format text|json|markdown`, `--all` (also unchanged paths),
+### Waivers
+
+A path the team has reviewed and accepts can be waived, so it stops failing the check. Each
+waiver needs a reason, an owner, and an expiry date; after that day it no longer applies and
+the CLI warns. `*` matches any run of characters in a path id (ids are in `--format json`).
+
+```json
+{
+  "waivers": [
+    {
+      "path": "internet->aws_lb.web:tcp:443",
+      "reason": "Public website entry point",
+      "owner": "@web-team",
+      "expires": "2027-06-30"
+    }
+  ]
+}
+```
+
+Pass it with `--waivers vpcdiff.waivers.json` (CLI) or `waivers:` (Action). Waived paths stay
+in the report, marked as waived; SARIF marks them as suppressed. Anyone who can edit the file
+can silence the check, so put it under CODEOWNERS with a security reviewer.
+
+Options: `--format text|json|markdown|sarif` (SARIF for code scanning; `--source-dir <dir>`
+points results at the resource blocks in that directory and its local modules; locations are relative to the Git repository root), `--all` (also unchanged paths),
+`--egress` (also paths from instances and ECS services to the internet: see below),
 `--fail-on added|changed|unknown|never` (default `added`; `added` also fails when the plan
 widens a path from the internet, for example a rule that goes from one host to
 `0.0.0.0/0`, or when a path that was open can no longer be decided). Set `NO_COLOR=1` to turn color off. Exit codes: `0` no failing paths, `1` failing paths, `2` usage or input
-error.
+error, `3` the only failing paths are ones the engine cannot decide (review them by hand).
+
+### Paths to the internet (egress)
+
+`--egress` (CLI), `egress: true` (Action), or the **Outbound** switch in the viewer adds paths
+from EC2 instances and ECS services to public addresses: the egress rules, the subnet's
+network ACL both ways, the route, and then the internet gateway (with a public address) or a
+public NAT gateway. A plan that opens a new way out, for example `0.0.0.0/0` egress on a
+database tier or a private subnet routed through a new NAT gateway, shows as
+"Outbound opened" and SARIF rule `VPCD009`. Outbound paths fail only `--fail-on changed` or
+stricter, because almost every security group allows all egress. Details:
+[docs/semantics/egress.md](docs/semantics/egress.md), [ADR 0013](docs/adr/0013-egress-paths.md).
+
+### Changes made outside Terraform (drift)
+
+Someone opens a port in the console to fix an incident. The next plan removes it, because
+the configuration does not have it, and the diff shows one deleted rule. vpcdiff reads the
+plan's `resource_drift` and says when a path was opened or closed outside Terraform. A plan
+that closes such a path gets a warning ("opened outside Terraform and closed by this plan")
+and SARIF rule `VPCD010`, because something may depend on it. Nothing to turn on: a plan
+made with refresh (the default) has the data. Details:
+[docs/semantics/drift.md](docs/semantics/drift.md), [ADR 0014](docs/adr/0014-drift-paths.md).
+
+## Coding agents (MCP)
+
+`vpcdiff mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server on
+stdio, so an agent that writes Terraform can check the plan before it applies it. It has one
+read-only tool, `vpcdiff_analyze_plan`, that takes a plan file (inside the directory the
+server runs in) or the plan JSON. It returns the report and an `exit_code`: `1` the plan
+opens or widens a path, `3` a person must review undecided paths, `0` nothing fails.
+
+Claude Code:
+
+```sh
+claude mcp add vpcdiff -- npx -y vpcdiff mcp
+```
+
+Other clients (Cursor, VS Code, and others) take the same command in their MCP config:
+
+```json
+{ "mcpServers": { "vpcdiff": { "command": "npx", "args": ["-y", "vpcdiff", "mcp"] } } }
+```
+
+The server reads only `.json` files inside its working directory (symlinks included), never
+writes, and makes no network requests. The agent's own review is not a gate: keep the
+GitHub Action as the check that a person sees.
 
 ## Interfaces
 
 | Interface | Use |
 |---|---|
 | Web viewer | Load a plan in the browser. Each path, from the internet or inside the VPC, with a verdict in plain words and a hop table. The plan never leaves your device. |
-| CLI | Guided mode in a terminal, or text, JSON, or Markdown output. Exit code `1` when the plan adds new exposure. |
+| CLI | Guided mode in a terminal, or text, JSON, or Markdown output. Exit code `1` when the plan adds new exposure, `3` when only undecided paths fail. |
 | GitHub Action | Posts a reachability summary on the pull request. |
 
 All three use the same engine.
@@ -184,6 +281,8 @@ reported as `unknown` with a reason, never as allowed or blocked by guess.
 | Paths inside the VPC: endpoint to endpoint through a security group reference (`security_groups`, `source_security_group_id`, `referenced_security_group_id`, `self`) | supported in one VPC, across an active VPC peering connection (`aws_vpc_peering_connection`, `_accepter`), and through a transit gateway in the plan (IPv4); middlebox routes are unknown |
 | `aws_db_instance` (endpoint; `publicly_accessible`, `aws_db_subnet_group`) | supported |
 | `aws_lb` (endpoint; internet-facing ALB and NLB, `aws_lb_listener` for NLBs without groups) | supported |
+| Paths to the internet from `aws_instance` and `aws_ecs_service`: egress rules, subnet NACLs, routes, internet gateway with a public address, public zonal `aws_nat_gateway` (its subnet NACL and route) | supported with `--egress` (IPv4); regional NAT gateways, NAT instances, Network Firewall, and other route targets are `unknown` ([details](docs/semantics/egress.md)) |
+| Transport security on `aws_lb` paths: `aws_lb_listener` protocol and `ssl_policy` (hybrid post-quantum key exchange for policies with `PQ` in the name; classical otherwise, also for no policy, which gets `ELBSecurityPolicy-2016-08`) | reported per path, never changes a verdict ([details](docs/semantics/transport.md)) |
 | `aws_rds_cluster_instance` (Aurora endpoint; groups and subnet group from `aws_rds_cluster`) | supported |
 | `aws_ecs_service` (endpoint with awsvpc `network_configuration`; public IP on Fargate only) | supported |
 | `aws_elb` (Classic Load Balancer endpoint in a VPC) | supported |
@@ -248,6 +347,9 @@ security review, and an updated support matrix.
 5. [Azure and Google Cloud](https://github.com/isthatpratik/vpcdiff/issues/36): done in
    v0.3.0 ([ADR 0011](docs/adr/0011-multi-cloud.md)). Google Cloud VMs and Cloud SQL, and
    Azure VMs, from the internet (#95, #96).
+6. [Paths to the internet](https://github.com/isthatpratik/vpcdiff/issues/181): outbound
+   paths through internet and NAT gateways, opt-in with `--egress` ([ADR 0013](docs/adr/0013-egress-paths.md)).
+   Next: on by default, with fixtures and oracle notes; IPv6 egress.
 
 ## Repository layout
 

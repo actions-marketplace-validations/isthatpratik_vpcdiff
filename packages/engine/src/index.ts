@@ -8,9 +8,12 @@ import { AzureModel, type AzVm } from "./azure/model.js";
 import { formatPorts, union, type IntervalSet, type Range } from "./intervals.js";
 import { ModelBuilder, type Endpoint } from "./model.js";
 import { cmp, parsePlan, PlanError, type Ambiguity, type Snapshot } from "./plan.js";
+import { egressCuts, egressPorts, evaluateEgress } from "./egress.js";
+import { withTransport } from "./transport.js";
 import { RESULT_FORMAT, type Change, type Note, type Outcome, type Path, type Protocol, type Result } from "./types.js";
 
 export { PlanError } from "./plan.js";
+export { transportWeakened } from "./transport.js";
 
 /**
  * Limits that keep a crafted plan from using all memory or time. A plan hits them only when
@@ -32,6 +35,8 @@ interface Budget {
   maxPaths: number;
   maxSegments: number;
   maxPairs: number;
+  /** Check paths from endpoints to the internet (ADR 0013). Off by default. */
+  egress: boolean;
 }
 
 /** True for the error a recursive walk throws when the plan's JSON is nested too deeply. */
@@ -39,7 +44,7 @@ export const isStackOverflow = (e: unknown): boolean => e instanceof RangeError 
 export * from "./types.js";
 
 /** Version of the engine package. */
-export const ENGINE_VERSION = "0.3.2";
+export const ENGINE_VERSION = "0.5.1";
 
 const PROTOCOLS: Protocol[] = ["tcp", "udp"];
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
@@ -107,9 +112,9 @@ function changeOf(before: Outcome, after: Outcome): Change {
 }
 
 /** Endpoints by address; RDS and load balancers have one entry per possible subnet. */
-function endpointsOf(snap: Snapshot): Map<string, Endpoint[]> {
+function endpointsOf(snap: Snapshot, egress: boolean): Map<string, Endpoint[]> {
   const out = new Map<string, Endpoint[]>();
-  for (const e of new ModelBuilder(snap).endpoints()) out.set(e.address, [...(out.get(e.address) ?? []), e]);
+  for (const e of new ModelBuilder(snap, { egress }).endpoints()) out.set(e.address, [...(out.get(e.address) ?? []), e]);
   return out;
 }
 
@@ -117,6 +122,12 @@ function endpointsOf(snap: Snapshot): Map<string, Endpoint[]> {
 function evaluateAll(list: Endpoint[] | undefined, p: Protocol, ports: Range): Outcome {
   if (!list?.length) return evaluate(undefined, p, ports);
   return combine(list.map((e) => evaluate(e, p, ports)), list.map((e) => (e.subnet.ok ? e.subnet.value : "unknown subnet")), list[0]?.placement);
+}
+
+/** A path to the internet for all placements of an endpoint. */
+function evaluateEgressAll(list: Endpoint[] | undefined, p: Protocol, ports: Range): Outcome {
+  if (!list?.length) return evaluateEgress(undefined, p, ports);
+  return combine(list.map((e) => evaluateEgress(e, p, ports)), list.map((e) => (e.subnet.ok ? e.subnet.value : "unknown subnet")), list[0]?.placement);
 }
 
 /** IPv6 from the internet for all placements of an endpoint. */
@@ -203,9 +214,9 @@ function notesFor(before: Snapshot, after: Snapshot): Note[] {
  * Internet-to-resource reachability before and after a Terraform plan.
  * `plan` is the parsed output of `terraform show -json <planfile>`.
  */
-export function analyze(plan: unknown, limits: { maxPaths?: number; maxSegments?: number; maxPairs?: number } = {}): Result {
+export function analyze(plan: unknown, limits: { maxPaths?: number; maxSegments?: number; maxPairs?: number; egress?: boolean } = {}): Result {
   try {
-    return analyzePlan(plan, { paths: 0, segments: 0, pairs: 0, maxPaths: limits.maxPaths ?? MAX_PATHS, maxSegments: limits.maxSegments ?? MAX_SEGMENTS, maxPairs: limits.maxPairs ?? MAX_PAIRS });
+    return analyzePlan(plan, { paths: 0, segments: 0, pairs: 0, maxPaths: limits.maxPaths ?? MAX_PATHS, maxSegments: limits.maxSegments ?? MAX_SEGMENTS, maxPairs: limits.maxPairs ?? MAX_PAIRS, egress: limits.egress === true });
   } catch (e) {
     // Deeply nested JSON overflows the stack in a recursive walk: still a plan we cannot read.
     // Any other RangeError is a defect in the engine and must stay visible, not get a wrong cause.
@@ -219,10 +230,18 @@ const MAX_VARIANTS = 8;
 
 /**
  * Everything a decision says about a path except the explanation: ports, protocol, sources,
- * verdicts, and outage risk. Hops and reasons name the instance that was tried, so they differ.
+ * verdicts, outage risk, and transport key exchange. Hops and reasons name the instance that was tried, so they differ.
  */
 const signature = (r: Result): string =>
-  JSON.stringify(r.paths.map(({ before, after, ...path }) => ({ ...path, before: { verdict: before.verdict, sources: before.sources }, after: { verdict: after.verdict, sources: after.sources } })));
+  JSON.stringify(
+    r.paths.map(({ before, after, transport, ...path }) => ({
+      ...path,
+      before: { verdict: before.verdict, sources: before.sources },
+      after: { verdict: after.verdict, sources: after.sources },
+      // Transport reasons name the listener that was tried; compare only what it decides.
+      transport: [transport?.before, transport?.after].map((t) => (t ? [t.keyExchange, t.protocol, t.policy] : null)),
+    })),
+  );
 
 /**
  * Analyzes the plan. An attribute that the configuration ties to one of several instances,
@@ -280,9 +299,13 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
     if (budget.paths > budget.maxPaths) throw new PlanError(`The plan has more than ${budget.maxPaths.toLocaleString("en-US")} paths to report. Split the plan, or narrow the security group rules that connect so many resources.`);
     return out;
   };
-  const { before, after } = parsePlan(plan, pins);
-  const epBefore = endpointsOf(before);
-  const epAfter = endpointsOf(after);
+  const { before, after, recorded } = parsePlan(plan, pins);
+  const epBefore = endpointsOf(before, budget.egress);
+  const epAfter = endpointsOf(after, budget.egress);
+  // The saved state before refresh, for a plan with drift (ADR 0014). Its cuts split ports
+  // where it decides differently; its own ports add no paths.
+  const epSaved = recorded ? endpointsOf(recorded, budget.egress) : undefined;
+  const savedCuts = (address: string, f: (e: Endpoint) => IntervalSet[]) => (epSaved?.get(address) ?? []).flatMap(f);
   const addresses = [...new Set([...epBefore.keys(), ...epAfter.keys()])].toSorted(cmp);
   const paths: Path[] = [];
 
@@ -298,8 +321,10 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
         toType: (a ?? b)?.[0]?.type ?? "",
         candidates: (p) => union(unionOf(b, (e) => exposedPorts(e, p)), unionOf(a, (e) => exposedPorts(e, p))),
         cuts: [...(b ?? []).flatMap(portCuts), ...(a ?? []).flatMap(portCuts)],
+        recordedCuts: savedCuts(address, portCuts),
         before: (p, seg) => evaluateAll(b, p, seg),
         after: (p, seg) => evaluateAll(a, p, seg),
+        ...(epSaved ? { recorded: (p: Protocol, seg: Range) => evaluateAll(epSaved.get(address), p, seg) } : {}),
         risk: () => deleteFirst(a, after),
       }),
     );
@@ -319,8 +344,10 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
         toType: (a ?? b)?.[0]?.type ?? "",
         candidates: (p) => union(ports6(b, p), ports6(a, p)),
         cuts: [...(b ?? []).flatMap(portCuts), ...(a ?? []).flatMap(portCuts)],
+        recordedCuts: savedCuts(address, portCuts),
         before: (p, seg) => evaluateAll6(b, p, seg),
         after: (p, seg) => evaluateAll6(a, p, seg),
+        ...(epSaved ? { recorded: (p: Protocol, seg: Range) => evaluateAll6(epSaved.get(address), p, seg) } : {}),
         risk: () => deleteFirst(a, after),
       }),
     );
@@ -348,9 +375,36 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
           toType: (ta ?? tb)?.[0]?.type ?? "",
           candidates: refs,
           cuts: [...fb ?? [], ...fa ?? [], ...tb ?? [], ...ta ?? []].flatMap(internalCuts),
+          recordedCuts: [...(epSaved?.get(from) ?? []), ...(epSaved?.get(to) ?? [])].flatMap(internalCuts),
           before: (p, seg) => evaluatePairs(fb, tb, p, seg),
           after: (p, seg) => evaluatePairs(fa, ta, p, seg),
+          ...(epSaved ? { recorded: (p: Protocol, seg: Range) => evaluatePairs(epSaved.get(from), epSaved.get(to), p, seg) } : {}),
           risk: () => [...new Set([...deleteFirst(fa, after, false), ...deleteFirst(ta, after, false)])].toSorted(cmp),
+        }),
+      );
+    }
+  }
+
+  // From each endpoint to the internet, when asked for (docs/semantics/egress.md, ADR 0013).
+  if (budget.egress) {
+    for (const address of addresses) {
+      const b = epBefore.get(address);
+      const a = epAfter.get(address);
+      paths.push(
+        ...pathsOf({
+          id: `${address}->internet`,
+          from: address,
+          fromType: (a ?? b)?.[0]?.type ?? "",
+          direction: "outbound",
+          to: "internet",
+          toType: "internet",
+          candidates: (p) => [...(b ?? []), ...(a ?? [])].map((e) => egressPorts(e, p)).reduce(union, []),
+          cuts: [...(b ?? []), ...(a ?? [])].flatMap(egressCuts),
+          recordedCuts: (epSaved?.get(address) ?? []).flatMap(egressCuts),
+          before: (p, seg) => evaluateEgressAll(b, p, seg),
+          after: (p, seg) => evaluateEgressAll(a, p, seg),
+          ...(epSaved ? { recorded: (p: Protocol, seg: Range) => evaluateEgressAll(epSaved.get(address), p, seg) } : {}),
+          risk: () => [],
         }),
       );
     }
@@ -360,6 +414,7 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
   const vmsOf = (snap: Snapshot) => new Map(new GcpModel(snap).vms().map((v) => [v.address, v]));
   const vmBefore = vmsOf(before);
   const vmAfter = vmsOf(after);
+  const vmSaved = recorded ? vmsOf(recorded) : undefined;
   for (const address of [...new Set([...vmBefore.keys(), ...vmAfter.keys()])].toSorted(cmp)) {
     const b: GcpVm | undefined = vmBefore.get(address);
     const a: GcpVm | undefined = vmAfter.get(address);
@@ -372,8 +427,10 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
         toType: (a ?? b)?.type ?? "",
         candidates: (p) => union(gcpExposed(b, p), gcpExposed(a, p)),
         cuts: [...gcpCuts(b), ...gcpCuts(a)],
+        recordedCuts: vmSaved ? gcpCuts(vmSaved.get(address)) : [],
         before: (p, seg) => evaluateGcp(b, p, seg),
         after: (p, seg) => evaluateGcp(a, p, seg),
+        ...(vmSaved ? { recorded: (p: Protocol, seg: Range) => evaluateGcp(vmSaved.get(address), p, seg) } : {}),
         risk: () => [],
       }),
     );
@@ -383,6 +440,7 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
   const azOf = (snap: Snapshot) => new Map(new AzureModel(snap).vms().map((v) => [v.address, v]));
   const azBefore = azOf(before);
   const azAfter = azOf(after);
+  const azSaved = recorded ? azOf(recorded) : undefined;
   for (const address of [...new Set([...azBefore.keys(), ...azAfter.keys()])].toSorted(cmp)) {
     const b: AzVm | undefined = azBefore.get(address);
     const a: AzVm | undefined = azAfter.get(address);
@@ -395,8 +453,10 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
         toType: (a ?? b)?.type ?? "",
         candidates: (p) => union(azureExposed(b, p), azureExposed(a, p)),
         cuts: [...azureCuts(b), ...azureCuts(a)],
+        recordedCuts: azSaved ? azureCuts(azSaved.get(address)) : [],
         before: (p, seg) => evaluateAzure(b, p, seg),
         after: (p, seg) => evaluateAzure(a, p, seg),
+        ...(azSaved ? { recorded: (p: Protocol, seg: Range) => evaluateAzure(azSaved.get(address), p, seg) } : {}),
         risk: () => [],
       }),
     );
@@ -409,7 +469,7 @@ function run(plan: unknown, budget: Budget, pins: ReadonlyMap<string, string>): 
   const merged = new Map<string, string[]>();
   for (const n of notes) merged.set(n.resource, [...new Set([...(merged.get(n.resource) ?? []), n.message])]);
   const unique = [...merged.entries()].map(([resource, messages]) => ({ resource, message: messages.toSorted(cmp).join("; ") })).toSorted((x, y) => cmp(x.resource, y.resource));
-  return { result: { format: RESULT_FORMAT, summary, paths, notes: unique }, ambiguous: new Map([...before.ambiguous, ...after.ambiguous]) };
+  return { result: { format: RESULT_FORMAT, summary, paths: withTransport(paths, before, after), notes: unique }, ambiguous: new Map([...before.ambiguous, ...after.ambiguous]) };
 }
 
 /** Ports any placement of `t` opens to a group of any placement of `a`. */
@@ -451,12 +511,17 @@ interface PathSpec {
   family?: "ipv6";
   provider?: "gcp" | "azure";
   fromType?: string;
+  direction?: "outbound";
   to: string;
   toType: string;
   candidates: (p: Protocol) => IntervalSet;
   cuts: IntervalSet[];
   before: (p: Protocol, seg: Range) => Outcome;
   after: (p: Protocol, seg: Range) => Outcome;
+  /** The outcome in the state saved before refresh, for a plan with drift (ADR 0014). */
+  recorded?: (p: Protocol, seg: Range) => Outcome;
+  /** Where the saved state's decision can change; used only to find drift inside a segment. */
+  recordedCuts?: IntervalSet[];
   risk: () => string[];
 }
 
@@ -464,23 +529,56 @@ interface PathSpec {
 function pathsWithin(spec: PathSpec, budget: Budget): Path[] {
   const out: Path[] = [];
   for (const p of PROTOCOLS) {
-    let run: { ports: Range; before: Outcome; after: Outcome } | undefined;
+    let run: { ports: Range; before: Outcome; after: Outcome; drift?: Outcome } | undefined;
     const flush = () => {
       if (!run) return;
       const ports = formatPorts([run.ports]);
       const risk = run.before.verdict === "allowed" && run.after.verdict === "allowed" ? spec.risk() : [];
-      out.push({ id: `${spec.id}:${p}:${ports}`, from: spec.from, ...(spec.fromType !== undefined ? { fromType: spec.fromType } : {}), ...(spec.family ? { family: spec.family } : {}), ...(spec.provider ? { provider: spec.provider } : {}), to: spec.to, toType: spec.toType, protocol: p, ports, change: changeOf(run.before, run.after), before: run.before, after: run.after, ...(risk.length ? { outageRisk: risk } : {}) });
+      const drift = run.drift ? { drift: { verdict: run.drift.verdict, sources: run.drift.sources } } : {};
+      out.push({ id: `${spec.id}:${p}:${ports}`, from: spec.from, ...(spec.fromType !== undefined ? { fromType: spec.fromType } : {}), ...(spec.direction ? { direction: spec.direction } : {}), ...(spec.family ? { family: spec.family } : {}), ...(spec.provider ? { provider: spec.provider } : {}), to: spec.to, toType: spec.toType, protocol: p, ports, change: changeOf(run.before, run.after), before: run.before, after: run.after, ...drift, ...(risk.length ? { outageRisk: risk } : {}) });
       run = undefined;
     };
-    for (const seg of segment(spec.candidates(p), spec.cuts)) {
+    const check = () => {
       if (++budget.segments > budget.maxSegments) throw new PlanError(`The plan needs more than ${budget.maxSegments.toLocaleString("en-US")} port checks. A security group or network ACL has far more rules than AWS allows; reduce them.`);
+    };
+    // A change outside Terraform: the saved state decides differently from the refreshed one.
+    const driftOf = (seg: Range, ob: Outcome): Outcome | undefined => {
+      const or = spec.recorded?.(p, seg);
+      return or && (or.verdict !== ob.verdict || (ob.verdict === "allowed" && JSON.stringify(or.sources) !== JSON.stringify(ob.sources))) ? or : undefined;
+    };
+    for (const seg of segment(spec.candidates(p), spec.cuts)) {
+      check();
       const ob = spec.before(p, seg);
       const oa = spec.after(p, seg);
-      // Merge neighboring port ranges with the same outcome on both sides.
-      if (run && run.ports[1] + 1 === seg[0] && JSON.stringify([run.before, run.after]) === JSON.stringify([ob, oa])) run.ports = [run.ports[0], seg[1]];
-      else {
-        flush();
-        run = { ports: seg, before: ob, after: oa };
+      // Segments come from the before and after sides only, so a plan whose drift changes
+      // no path gives the same paths. Where the saved state differs inside a segment, the
+      // segment is split at the saved state's cuts, and each part is evaluated again.
+      let parts: { seg: Range; ob: Outcome; oa: Outcome; od?: Outcome }[] = [{ seg, ob, oa }];
+      if (spec.recorded) {
+        const subs = segment([seg], spec.recordedCuts ?? []);
+        // Only the extra parts count against the budget, so drift that splits nothing costs nothing.
+        const ods = subs.map((sub, i) => {
+          if (i > 0) check();
+          return driftOf(sub, subs.length === 1 ? ob : spec.before(p, sub));
+        });
+        if (ods.some(Boolean)) {
+          parts = [];
+          subs.forEach((sub, i) => {
+            const od = ods[i];
+            const last = parts.at(-1);
+            if (last && JSON.stringify([last.od?.verdict, last.od?.sources]) === JSON.stringify([od?.verdict, od?.sources])) last.seg = [last.seg[0], sub[1]];
+            else parts.push({ seg: sub, ob, oa, ...(od ? { od } : {}) });
+          });
+          if (parts.length > 1) parts = parts.map((x) => ({ ...x, ob: spec.before(p, x.seg), oa: spec.after(p, x.seg) }));
+        }
+      }
+      for (const x of parts) {
+        // Merge neighboring port ranges with the same outcome on every side.
+        if (run && run.ports[1] + 1 === x.seg[0] && JSON.stringify([run.before, run.after, run.drift?.verdict, run.drift?.sources]) === JSON.stringify([x.ob, x.oa, x.od?.verdict, x.od?.sources])) run.ports = [run.ports[0], x.seg[1]];
+        else {
+          flush();
+          run = { ports: x.seg, before: x.ob, after: x.oa, ...(x.od ? { drift: x.od } : {}) };
+        }
       }
     }
     flush();

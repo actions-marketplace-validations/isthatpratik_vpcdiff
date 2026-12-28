@@ -1,5 +1,8 @@
 // src/index.ts
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+
+// src/main.ts
+import { resolve } from "node:path";
 
 // ../engine/src/intervals.ts
 var EMPTY = [];
@@ -158,7 +161,7 @@ function evaluate(ep, p, ports) {
   const portText = `${p}/${formatPorts([ports])}`;
   const add = (hop, resource, decision, rule) => hops.push({ hop, resource, decision, rule, doc: DOC[hop] });
   const undecided = [];
-  const cidrList = (set) => {
+  const cidrList2 = (set) => {
     const list = setToCidrs(set);
     return list.length > 6 ? `${list.slice(0, 6).join(", ")} and ${list.length - 6} more` : list.join(", ");
   };
@@ -242,7 +245,7 @@ function evaluate(ep, p, ports) {
     return stop("unknown", reason);
   }
   const someOnly = subtract(intersect(some, sources), full);
-  if (!isEmpty(someOnly)) undecided.push(`responses to ${cidrList(someOnly)} are allowed only for some client ephemeral ports, so they depend on the client's operating system`);
+  if (!isEmpty(someOnly)) undecided.push(`responses to ${cidrList2(someOnly)} are allowed only for some client ephemeral ports, so they depend on the client's operating system`);
   add("nacl-outbound", nacl.resource, equals(full, sources) ? "allow" : "partial", outText);
   sources = full;
   if (!ep.routeTable.ok) return unknownAt("route", ep.subnet.ok ? ep.subnet.value : ep.address, ep.routeTable.reason);
@@ -279,7 +282,7 @@ function evaluate(ep, p, ports) {
     add("route", table.resource, "deny", why);
     return stop("blocked", `the response cannot return to the internet: ${why}`);
   }
-  if (!isEmpty(unresolved)) undecided.push(`responses to ${cidrList(unresolved)} cannot be decided: ${unresolvedReasons.join("; ")}`);
+  if (!isEmpty(unresolved)) undecided.push(`responses to ${cidrList2(unresolved)} cannot be decided: ${unresolvedReasons.join("; ")}`);
   if (listDoubt.length) undecided.push(`responses to addresses in a prefix list may use another route: ${listDoubt.join("; ")}`);
   add("route", table.resource, equals(viaIgw, sources) ? "allow" : "partial", routeTexts.join("; "));
   return { verdict: "allowed", sources: equals(viaIgw, universe) ? ["internet"] : setToCidrs(viaIgw), hops, reason: undecided.join("; ") };
@@ -816,12 +819,12 @@ function transitStep(table, at, peerCidr, peer, own, peerVpc, ownAz, transit) {
   const zone = `${att.address} has a subnet in ${ownAz.value}`;
   return { decision: "allow", resource: t.resource, rule: `${texts.join("; ")}; ${zone}; ${att.address} uses ${name}: ${tgwTexts.join("; ")}` };
 }
-function naclStep(nacl, at, dir, peerCidr, peer, p, ports, ephemeral) {
+function naclStep(nacl, at, dir, peerCidr, peer, p, ports, ephemeral2) {
   if (!nacl.ok) return { decision: "unknown", resource: at, rule: nacl.reason, reason: nacl.reason };
   const n = nacl.value;
   const rules = n[dir];
   if (!rules.ok) return { decision: "unknown", resource: n.resource, rule: rules.reason, reason: rules.reason };
-  const segs = ephemeral ? segment(EPHEMERAL, rules.value.map((r) => r.ports)) : [ports];
+  const segs = ephemeral2 ? segment(EPHEMERAL, rules.value.map((r) => r.ports)) : [ports];
   const texts = /* @__PURE__ */ new Set();
   let full = 0;
   let none = 0;
@@ -832,7 +835,7 @@ function naclStep(nacl, at, dir, peerCidr, peer, p, ports, ephemeral) {
     else if (isEmpty(r.allowed)) none++;
   }
   const rule = [...texts].join("; ");
-  const what = ephemeral ? "the response" : "the request";
+  const what = ephemeral2 ? "the response" : "the request";
   if (full === segs.length) return { decision: "allow", resource: n.resource, rule };
   if (none === segs.length) return { decision: "deny", resource: n.resource, rule, reason: `${n.resource} denies ${what} ${dir === "ingress" ? "from" : "to"} the subnet of ${peer}` };
   const why = full + none === segs.length ? `${n.resource} allows the response only for some client ephemeral ports in ${formatPorts(EPHEMERAL)}; the result depends on the client's operating system` : `${n.resource} decides ${what} for only part of the subnet of ${peer}, and its address is not known before apply`;
@@ -974,7 +977,18 @@ var cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 var PlanError = class extends Error {
 };
 var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var stripKeys = (address) => address.replace(/\[[^\]]*\]/g, "");
+function stripKeys(address) {
+  let out = "";
+  let i = 0;
+  while (i < address.length) {
+    const open = address.indexOf("[", i);
+    const close = open < 0 ? -1 : address.indexOf("]", open + 1);
+    if (close < 0) return out + address.slice(i);
+    out += address.slice(i, open);
+    i = close + 1;
+  }
+  return out;
+}
 var MODULE_PATH = "(?:module\\.[\\w-]+(?:\\[[^\\]]+\\])?\\.)*";
 var RESOURCE_REF = new RegExp(`^${MODULE_PATH}(?:aws|google|azurerm)_\\w+\\.[\\w-]+(?:\\[[^\\]]+\\])?(?:\\.|$)`);
 var RESOURCE_BASE = new RegExp(`^(${MODULE_PATH}(?:aws|google|azurerm)_\\w+\\.[\\w-]+(?:\\[[^\\]]+\\])?)$`);
@@ -1021,7 +1035,8 @@ function configRefs(plan) {
     const mod = frame.mod;
     for (const r of Array.isArray(mod.resources) ? mod.resources : []) {
       if (!isObj(r) || r.mode !== "managed") continue;
-      const info = { refs: {}, fullRefs: {}, configured: /* @__PURE__ */ new Set(), otherRefs: /* @__PURE__ */ new Set() };
+      const info = { refs: {}, fullRefs: {}, configured: /* @__PURE__ */ new Set(), otherRefs: /* @__PURE__ */ new Set(), selectors: /* @__PURE__ */ new Set() };
+      const plain = /* @__PURE__ */ new Set();
       for (const [attr, expr] of Object.entries(isObj(r.expressions) ? r.expressions : {})) {
         info.configured.add(attr);
         const found = /* @__PURE__ */ new Set();
@@ -1032,11 +1047,16 @@ function configRefs(plan) {
           const m = RESOURCE_BASE.exec(ref);
           if (m) found.add(m[1]);
           if (RESOURCE_REF.test(ref)) full.add(ref);
-          else info.otherRefs.add(attr);
+          else {
+            info.otherRefs.add(attr);
+            if (selector(frame, ref, plan)) info.selectors.add(attr);
+            else plain.add(attr);
+          }
         }
         if (found.size) info.refs[attr] = [...found].sort(cmp);
         if (full.size) info.fullRefs[attr] = [...full].sort(cmp);
       }
+      for (const attr of plain) info.selectors.delete(attr);
       out.set(prefix + String(r.address), info);
     }
     for (const [name, call] of Object.entries(isObj(mod.module_calls) ? mod.module_calls : {})) {
@@ -1046,6 +1066,22 @@ function configRefs(plan) {
   const root = isObj(plan.configuration) ? plan.configuration.root_module : void 0;
   if (isObj(root)) walkModule({ mod: root, prefix: "" }, "");
   return out;
+}
+function selector(frame, ref, plan) {
+  if (ref === "count.index") return true;
+  const name = VARIABLE.exec(ref)?.[1];
+  if (!name || ref !== `var.${name}`) return false;
+  let value;
+  if (frame.parent) {
+    const input2 = frame.parent.inputs[name];
+    const decl = isObj(frame.mod.variables) ? frame.mod.variables[name] : void 0;
+    if (isObj(input2)) value = "constant_value" in input2 && !Array.isArray(input2.references) ? input2.constant_value : void 0;
+    else value = isObj(decl) ? decl.default : void 0;
+  } else {
+    const v = isObj(plan.variables) ? plan.variables[name] : void 0;
+    value = isObj(v) ? v.value : void 0;
+  }
+  return typeof value === "boolean";
 }
 function collect(v, add) {
   if (Array.isArray(v)) v.forEach((x) => collect(x, add));
@@ -1064,33 +1100,41 @@ function parsePlan(input2, pins = /* @__PURE__ */ new Map()) {
   const refs = configRefs(input2);
   const before = { side: "before", resources: /* @__PURE__ */ new Map(), byId: /* @__PURE__ */ new Map(), instancesOf: /* @__PURE__ */ new Map(), ambiguous: /* @__PURE__ */ new Map() };
   const after = { side: "after", resources: /* @__PURE__ */ new Map(), byId: /* @__PURE__ */ new Map(), instancesOf: /* @__PURE__ */ new Map(), ambiguous: /* @__PURE__ */ new Map() };
-  const changes = input2.resource_changes.filter(isObj).toSorted((a, b) => cmp(String(a.address), String(b.address)));
-  for (const rc of changes) {
-    if (rc.mode !== "managed" || !isObj(rc.change)) continue;
+  const add = (snap, rc, values, unknown4) => {
+    if (!isObj(values)) return;
     const address = String(rc.address);
-    const type = String(rc.type);
-    const actions = Array.isArray(rc.change.actions) ? rc.change.actions.map(String) : [];
     const base = stripKeys(address);
-    const info = refs.get(base) ?? { refs: {}, fullRefs: {}, configured: /* @__PURE__ */ new Set(), otherRefs: /* @__PURE__ */ new Set() };
-    const sides = [
-      [before, rc.change.before, false],
-      [after, rc.change.after, rc.change.after_unknown ?? false]
-    ];
-    for (const [snap, values, unknown4] of sides) {
-      if (!isObj(values)) continue;
-      let pinned = info.refs;
-      for (const [key, instance] of pins) {
-        const [target, attr] = key.split("\0");
-        if (target === address) pinned = { ...pinned, [attr]: [instance] };
-      }
-      snap.resources.set(address, { address, type, values, unknown: unknown4, refs: pinned, fullRefs: info.fullRefs, configured: info.configured, otherRefs: info.otherRefs, actions });
-      if (typeof values.id === "string") snap.byId.set(values.id, address);
-      const list = snap.instancesOf.get(base) ?? [];
-      list.push(address);
-      snap.instancesOf.set(base, list);
+    const info = refs.get(base) ?? { refs: {}, fullRefs: {}, configured: /* @__PURE__ */ new Set(), otherRefs: /* @__PURE__ */ new Set(), selectors: /* @__PURE__ */ new Set() };
+    let pinned = info.refs;
+    for (const [key, instance] of pins) {
+      const [target, attr] = key.split("\0");
+      if (target === address) pinned = { ...pinned, [attr]: [instance] };
     }
+    const actions = isObj(rc.change) && Array.isArray(rc.change.actions) ? rc.change.actions.map(String) : [];
+    snap.resources.set(address, { address, type: String(rc.type), values, unknown: unknown4, refs: pinned, fullRefs: info.fullRefs, configured: info.configured, otherRefs: info.otherRefs, selectors: info.selectors, actions });
+    if (typeof values.id === "string") snap.byId.set(values.id, address);
+    const list = snap.instancesOf.get(base) ?? [];
+    list.push(address);
+    snap.instancesOf.set(base, list);
+  };
+  const managed = (list) => (Array.isArray(list) ? list : []).filter((rc) => isObj(rc) && rc.mode === "managed" && isObj(rc.change)).toSorted((a, b) => cmp(String(a.address), String(b.address)));
+  const changes = managed(input2.resource_changes);
+  for (const rc of changes) {
+    add(before, rc, rc.change.before, false);
+    add(after, rc, rc.change.after, rc.change.after_unknown ?? false);
   }
-  return { before, after };
+  const drift = managed(input2.resource_drift);
+  if (!drift.length) return { before, after };
+  const recorded = { side: "before", resources: /* @__PURE__ */ new Map(), byId: /* @__PURE__ */ new Map(), instancesOf: /* @__PURE__ */ new Map(), ambiguous: /* @__PURE__ */ new Map() };
+  const keyOf = (rc) => `${String(rc.address)}\0${typeof rc.deposed === "string" ? rc.deposed : ""}`;
+  const saved = new Map(drift.map((rc) => [keyOf(rc), rc]));
+  for (const rc of changes) {
+    const d = saved.get(keyOf(rc));
+    saved.delete(keyOf(rc));
+    add(recorded, d ?? rc, (d ?? rc).change.before, false);
+  }
+  for (const rc of saved.values()) add(recorded, rc, rc.change.before, false);
+  return { before, after, recorded };
 }
 function isUnknown(r, path) {
   let u = r.unknown;
@@ -1114,7 +1158,7 @@ function hasUnknown(r, path) {
   return any(u);
 }
 var refOrder = (r) => r.kind === "resource" ? `0${r.address}` : r.kind === "external" ? `1${r.id}` : `2${r.reason}`;
-function resolveRefs(snap, r, attr, targetType) {
+function resolveRefs(snap, r, attr, targetType, single = false) {
   const value = r.values[attr];
   const fail = (reason) => [{ kind: "unknown", reason }];
   if (!isUnknown(r, [attr])) {
@@ -1129,14 +1173,16 @@ function resolveRefs(snap, r, attr, targetType) {
       } else unknownCount++;
     });
     if (!unknownCount) return known4.toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
-    if (r.otherRefs.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
+    if (r.otherRefs.has(attr) && !r.selectors.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
     const knownAddresses = new Set(known4.flatMap((k) => k.kind === "resource" ? [stripKeys(k.address)] : []));
     const rest = fromConfig(snap, r, attr, targetType).filter((x) => !(x.kind === "resource" && knownAddresses.has(stripKeys(x.address))));
     if (rest.length !== unknownCount || rest.some((x) => x.kind !== "resource")) return fail(`${r.address}: ${attr} has elements that are unknown until apply and cannot be matched to resources`);
     return [...known4, ...rest].toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
   }
-  if (r.otherRefs.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
-  return fromConfig(snap, r, attr, targetType).toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
+  if (r.otherRefs.has(attr) && !r.selectors.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
+  const refs = fromConfig(snap, r, attr, targetType);
+  if (r.selectors.has(attr) && !single && refs.length !== 1) return fail(`${r.address}: ${attr} chooses among ${refs.length} resources when the plan is applied`);
+  return refs.toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
 }
 var ADDRESS = /^((?:module\.[\w-]+(?:\[[^\]]+\])?\.)*)((?:aws|google|azurerm)_\w+\.[\w-]+(?:\[[^\]]+\])?(?:\.\w+)?)$/;
 function localize(from, ref) {
@@ -1158,7 +1204,10 @@ function instanceOf(snap, t) {
 }
 function fromConfig(snap, r, attr, targetType) {
   const types = Array.isArray(targetType) ? targetType : [targetType];
-  const targets = (r.refs[attr] ?? []).filter((a) => types.includes(stripKeys(a).split(".").at(-2) ?? ""));
+  const typeOf2 = (a) => stripKeys(a).split(".").at(-2) ?? "";
+  const other = r.selectors.has(attr) ? (r.refs[attr] ?? []).find((a) => !types.includes(typeOf2(a))) : void 0;
+  if (other) return [{ kind: "unknown", reason: `${r.address}: ${attr} chooses between ${localize(r.address, other)} and other resources when the plan is applied` }];
+  const targets = (r.refs[attr] ?? []).filter((a) => types.includes(typeOf2(a)));
   if (!targets.length) return [{ kind: "unknown", reason: `${r.address}: ${attr} is unknown until apply and has no resource reference` }];
   const refs = targets.map((ref) => {
     const t = localize(r.address, ref);
@@ -1174,7 +1223,7 @@ function fromConfig(snap, r, attr, targetType) {
   });
 }
 function resolveRef(snap, r, attr, targetType) {
-  const refs = resolveRefs(snap, r, attr, targetType);
+  const refs = resolveRefs(snap, r, attr, targetType, true);
   if (refs.length === 1 && refs[0]?.kind === "resource") return refs[0];
   const named = refs.flatMap((x) => x.kind === "resource" ? [x.address] : x.kind === "unknown" && x.candidates ? x.candidates : []);
   if (refs.length && named.length > 1 && refs.every((x) => x.kind === "resource" || x.kind === "unknown" && x.candidates)) {
@@ -1184,6 +1233,7 @@ function resolveRef(snap, r, attr, targetType) {
   if (!refs.length) return { kind: "unknown", reason: `${r.address}: ${attr} is not set` };
   return { kind: "unknown", reason: `${r.address}: ${attr} refers to ${refs.length} resources` };
 }
+var isNull = (r, attr) => isUnknown(r, [attr]) ? !r.configured.has(attr) : r.values[attr] === null || r.values[attr] === void 0 || r.values[attr] === "";
 
 // ../engine/src/model.ts
 var IPV6_ALL = [[0n, IPV6_MAX]];
@@ -1225,10 +1275,13 @@ function azOf(s) {
   return az && !isUnknown(s, ["availability_zone"]) ? known(az) : unknown(`${s.address}: availability_zone is unknown until apply`);
 }
 var typeOf = (address) => address.replace(/\[[^\]]*\]/g, "").split(".").at(-2) ?? "";
+var subnetChoice = (refs) => {
+  if (refs.length === 1 && refs[0]?.kind === "unknown" && refs[0].candidates) return refs[0].candidates;
+  return refs.length > 1 && refs.every((r) => r.kind === "resource") ? refs.map((r) => r.address).toSorted(cmp) : [];
+};
 var str = (v) => typeof v === "string" && v !== "" ? v : void 0;
 var num = (v) => typeof v === "number" ? v : typeof v === "string" && /^-?\d+$/.test(v) ? Number(v) : void 0;
 var arr = (v) => Array.isArray(v) ? v : [];
-var isNull = (r, attr) => isUnknown(r, [attr]) ? !r.configured.has(attr) : r.values[attr] === null || r.values[attr] === void 0 || r.values[attr] === "";
 function normalizeProtocol(p) {
   const s = String(p).toLowerCase();
   if (s === "-1" || s === "all") return "all";
@@ -1276,8 +1329,13 @@ var Index = class {
   }
 };
 var ModelBuilder = class {
-  constructor(snap) {
+  /**
+   * `egress`: resolve NAT gateways for paths to the internet. Off, the model reads nothing
+   * about them, so a run without egress is the same as before ADR 0013 (no new ambiguity keys).
+   */
+  constructor(snap, opts = {}) {
     this.snap = snap;
+    this.opts = opts;
     this.indexRuleResources();
     for (const r of snap.resources.values()) {
       if (!UNMODELED.has(r.type)) continue;
@@ -1296,6 +1354,7 @@ var ModelBuilder = class {
     }
   }
   snap;
+  opts;
   /** Target address to the unmodeled resources that point at it. */
   touchedBy = /* @__PURE__ */ new Map();
   sgRules = new Index();
@@ -1337,7 +1396,7 @@ var ModelBuilder = class {
     const ref = resolveRef(this.snap, r, attr, type);
     if (ref.kind === "resource") return known(ref.address);
     if (ref.kind === "external") return unknown(`${r.address}: ${attr} = ${ref.id} is not managed in this plan`);
-    return unknown(ref.reason);
+    return attr === "vpc_id" ? this.linkedVpc(r, ref.reason) : unknown(ref.reason);
   }
   /** Like refTo, but a known ID outside the plan is `null` (it cannot point at a modeled object). */
   optionalRefTo(r, attr, type) {
@@ -1345,7 +1404,107 @@ var ModelBuilder = class {
     const ref = resolveRef(this.snap, r, attr, type);
     if (ref.kind === "resource") return known(ref.address);
     if (ref.kind === "external") return known(null);
-    return unknown(ref.reason);
+    return attr === "vpc_id" ? this.linkedVpc(r, ref.reason) : unknown(ref.reason);
+  }
+  /** Groups of resources that AWS requires to be in one VPC, with the VPCs they name. Built on first use. */
+  vpcLinks;
+  /**
+   * The VPC of `r` when its own `vpc_id` is unknown, from the resources linked to it
+   * (issue #192, docs/semantics/terraform-plan-json.md "A VPC from linked resources").
+   */
+  linkedVpc(r, reason) {
+    this.vpcLinks ??= this.buildVpcLinks();
+    const vpcs = [...this.vpcLinks.vpcs.get(this.vpcLinks.find(r.address)) ?? []].toSorted(cmp);
+    if (!vpcs.length) return unknown(reason);
+    const name = (v2) => v2.startsWith("external:") ? v2.slice("external:".length) : v2;
+    if (vpcs.length > 1) return unknown(`${reason}; resources that AWS requires to be in one VPC with it are in different VPCs (${vpcs.map(name).join(", ")}), so the plan cannot apply`);
+    const v = vpcs[0];
+    if (v.startsWith("external:")) return unknown(`${reason}; resources linked to it are in ${name(v)}, which is not managed in this plan`);
+    return known(v);
+  }
+  buildVpcLinks() {
+    const parent = /* @__PURE__ */ new Map();
+    const find = (a) => {
+      let x = a;
+      while (parent.has(x) && parent.get(x) !== x) x = parent.get(x);
+      return x;
+    };
+    const link = (a, b) => {
+      for (const x of [a, b]) if (!parent.has(x)) parent.set(x, x);
+      const [ra, rb] = [find(a), find(b)];
+      if (ra !== rb) parent.set(cmp(ra, rb) < 0 ? rb : ra, cmp(ra, rb) < 0 ? ra : rb);
+    };
+    const one = (r, attr, types) => {
+      const refs = resolveRefs(this.snap, r, attr, types);
+      return refs.length === 1 && refs[0]?.kind === "resource" ? refs[0].address : void 0;
+    };
+    const IGW = ["aws_internet_gateway"];
+    const groups = /* @__PURE__ */ new Map();
+    const single = /* @__PURE__ */ new Set();
+    for (const a of this.ofType("aws_route_table_association")) {
+      const rt = one(a, "route_table_id", ["aws_route_table"]);
+      const choice = subnetChoice(resolveRefs(this.snap, a, "subnet_id", ["aws_subnet"], true));
+      if (choice.length > 1) {
+        const g = groups.get(choice.join("\0")) ?? { subnets: choice, tables: [] };
+        g.tables.push(rt);
+        groups.set(choice.join("\0"), g);
+        continue;
+      }
+      const subnet = one(a, "subnet_id", ["aws_subnet"]);
+      if (subnet) single.add(subnet);
+      const end = subnet ?? one(a, "gateway_id", IGW);
+      if (rt && end) link(rt, end);
+    }
+    for (const g of groups.values()) {
+      const rt = g.tables[0];
+      if (rt && g.tables.length === g.subnets.length && g.tables.every((t) => t === rt) && !g.subnets.some((x) => single.has(x))) for (const x of g.subnets) link(rt, x);
+    }
+    for (const x of this.ofType("aws_route")) {
+      const rt = one(x, "route_table_id", ["aws_route_table"]);
+      const gw = one(x, "gateway_id", IGW);
+      if (rt && gw) link(rt, gw);
+    }
+    for (const t of this.ofType("aws_route_table")) {
+      const gws = /* @__PURE__ */ new Set();
+      for (const route of arr(t.values.route)) {
+        const id = isObj(route) ? str(route.gateway_id) : void 0;
+        const a = id ? this.snap.byId.get(id) : void 0;
+        if (a && this.get(a)?.type === "aws_internet_gateway") gws.add(a);
+      }
+      for (const ref of t.otherRefs.has("route") ? [] : t.refs.route ?? []) {
+        const a = instanceOf(this.snap, localize(t.address, ref));
+        if (a && this.get(a)?.type === "aws_internet_gateway") gws.add(a);
+      }
+      for (const g of gws) link(t.address, g);
+    }
+    const shared = /* @__PURE__ */ new Set();
+    let sharedUnknown = false;
+    for (const a of this.ofType("aws_vpc_security_group_vpc_association")) {
+      const refs = resolveRefs(this.snap, a, "security_group_id", ["aws_security_group"]);
+      for (const ref of refs) if (ref.kind === "resource") shared.add(ref.address);
+      if (!refs.length || refs.some((ref) => ref.kind !== "resource")) sharedUnknown = true;
+    }
+    for (const i of this.ofType("aws_instance")) {
+      const subnet = one(i, "subnet_id", ["aws_subnet"]);
+      if (!subnet) continue;
+      for (const ref of resolveRefs(this.snap, i, "vpc_security_group_ids", ["aws_security_group", "aws_default_security_group"])) {
+        if (ref.kind !== "resource") continue;
+        const g = this.get(ref.address);
+        if (g?.type === "aws_default_security_group" || g?.actions.includes("create") && !sharedUnknown && !shared.has(g.address)) link(subnet, ref.address);
+      }
+    }
+    const vpcs = /* @__PURE__ */ new Map();
+    for (const a of [...parent.keys()].toSorted(cmp)) {
+      const r = this.get(a);
+      if (!r) continue;
+      const refs = resolveRefs(this.snap, r, "vpc_id", ["aws_vpc"]);
+      const ref = refs.length === 1 ? refs[0] : void 0;
+      const v = ref?.kind === "resource" ? ref.address : ref?.kind === "external" ? `external:${ref.id}` : void 0;
+      if (!v) continue;
+      const root = find(a);
+      vpcs.set(root, (vpcs.get(root) ?? /* @__PURE__ */ new Set()).add(v));
+    }
+    return { find, vpcs };
   }
   /**
    * The target key of an attribute that holds the ID of a security group, route table,
@@ -1357,13 +1516,17 @@ var ModelBuilder = class {
     if (isNull(r, attr)) return known(null);
     const v = r.values[attr];
     if (!isUnknown(r, [attr]) && typeof v === "string") return this.keyOfId(v, normalize);
-    if (r.otherRefs.has(attr)) return unknown(`${r.address}: ${attr} uses values that are unknown until apply`);
+    if (r.otherRefs.has(attr) && !r.selectors.has(attr)) return unknown(`${r.address}: ${attr} uses values that are unknown until apply`);
     const bases = /* @__PURE__ */ new Map();
     for (const ref of r.fullRefs[attr] ?? []) {
       const m = /^(.*?aws_\w+\.[\w-]+(?:\[[^\]]+\])?)(?:\.(\w+))?$/.exec(localize(r.address, ref));
       if (!m) continue;
       const base2 = m[1];
+      if (m[2] && bases.get(base2) && bases.get(base2) !== m[2]) return unknown(`${r.address}: ${attr} can be ${base2}.${bases.get(base2)} or ${base2}.${m[2]}`);
       if (m[2] || !bases.has(base2)) bases.set(base2, m[2] ?? bases.get(base2));
+    }
+    if (!r.selectors.has(attr)) {
+      for (const b of [...bases.keys()]) if (!b.endsWith("]") && [...bases.keys()].some((o) => o.startsWith(`${b}[`))) bases.delete(b);
     }
     if (bases.size !== 1) return unknown(`${r.address}: ${attr} is unknown until apply and cannot be matched to one resource`);
     const [base, part] = [...bases.entries()][0];
@@ -1657,7 +1820,7 @@ var ModelBuilder = class {
     if (gw.value === null) return { kind: "unknown", reason: `${text}: gateway is not in this plan` };
     const t = typeOf(gw.value);
     if (t === "aws_internet_gateway") return { kind: "igw", address: gw.value };
-    if (t === "aws_nat_gateway") return dropOf("nat_gateway_id");
+    if (t === "aws_nat_gateway") return { ...dropOf("nat_gateway_id"), ...this.opts.egress ? { nat: known(gw.value) } : {} };
     return { kind: "other", text: t.replace(/^aws_/, "").replaceAll("_", " ") };
   }
   /**
@@ -1699,6 +1862,11 @@ var ModelBuilder = class {
       if (other === "vpc_peering_connection_id" && target.kind === "drop") {
         const id = r.values.vpc_peering_connection_id;
         target = { ...target, peering: !isUnknown(r, ["vpc_peering_connection_id"]) && typeof id === "string" ? this.peeringById(r, id) : this.refTo(r, "vpc_peering_connection_id", "aws_vpc_peering_connection") };
+      }
+      if (other === "nat_gateway_id" && target.kind === "drop" && this.opts.egress) {
+        const id = r.values.nat_gateway_id;
+        const byId = !isUnknown(r, ["nat_gateway_id"]) && typeof id === "string" ? this.snap.byId.get(id) : void 0;
+        target = { ...target, nat: byId ? known(byId) : !isUnknown(r, ["nat_gateway_id"]) && typeof id === "string" ? unknown(`${r.address}: NAT gateway ${id} is not in this plan`) : this.refTo(r, "nat_gateway_id", "aws_nat_gateway") };
       }
       if (other === "transit_gateway_id" && target.kind === "other") {
         const id = r.values.transit_gateway_id;
@@ -1988,6 +2156,13 @@ var ModelBuilder = class {
       if (str(raw[key]) || isUnknown(r, [...path, key])) {
         const d = dropOf(key);
         if (d?.kind === "drop" && key === "vpc_peering_connection_id") return { ...d, peering: this.inlinePeering(r, raw, path) };
+        if (d?.kind === "drop" && key === "nat_gateway_id" && this.opts.egress) {
+          const id = raw.nat_gateway_id;
+          const byId = !isUnknown(r, [...path, "nat_gateway_id"]) && typeof id === "string" ? this.snap.byId.get(id) : void 0;
+          const refs = r.otherRefs.has("route") ? [] : fromConfig(this.snap, r, "route", "aws_nat_gateway");
+          const nat = byId ? known(byId) : typeof id === "string" && !isUnknown(r, [...path, "nat_gateway_id"]) ? unknown(`${r.address}: NAT gateway ${id} is not in this plan`) : refs.length === 1 && refs[0]?.kind === "resource" ? known(refs[0].address) : unknown(`${r.address}: the NAT gateway of a route is unknown until apply`);
+          return { ...d, nat };
+        }
         if (key === "transit_gateway_id") {
           const id = raw.transit_gateway_id;
           const refs = r.otherRefs.has("route") ? [] : fromConfig(this.snap, r, "route", "aws_ec2_transit_gateway");
@@ -2305,15 +2480,37 @@ var ModelBuilder = class {
   subnetRouteTable(subnet, vpc) {
     const assoc = /* @__PURE__ */ new Set();
     const assocVia = [];
+    const named = /* @__PURE__ */ new Set();
+    const groups = /* @__PURE__ */ new Map();
     for (const a of this.ofType("aws_route_table_association")) {
+      const choice = isNull(a, "subnet_id") ? [] : subnetChoice(resolveRefs(this.snap, a, "subnet_id", "aws_subnet", true));
+      if (choice.length > 1) {
+        const key = choice.join("\0");
+        const g = groups.get(key) ?? { subnets: choice, members: [] };
+        g.members.push(a);
+        groups.set(key, g);
+        continue;
+      }
       const s = this.optionalRefTo(a, "subnet_id", "aws_subnet");
       if (!s.ok) return unknown(s.reason);
+      if (s.value) named.add(s.value);
       if (s.value !== subnet) continue;
       const t = this.target(a, "route_table_id");
       if (!t.ok) return unknown(t.reason);
       if (t.value === null) return unknown(`${a.address}: route table is not in this plan`);
       assoc.add(t.value);
       assocVia.push(a.address);
+    }
+    for (const g of [...groups.values()].filter((x) => x.subnets.includes(subnet))) {
+      const tables = g.members.map((a) => this.target(a, "route_table_id"));
+      const first = tables[0];
+      const same = first?.ok && first.value !== null && tables.every((t) => t.ok && t.value === first.value);
+      if (g.members.length !== g.subnets.length || !same || g.subnets.some((x) => named.has(x))) {
+        for (const a of g.members) this.optionalRefTo(a, "subnet_id", "aws_subnet");
+        return unknown(`${subnet}: ${g.members.length} route table associations (${g.members.map((a) => a.address).join(", ")}) each name one of ${g.subnets.length} subnets, and the plan does not say which`);
+      }
+      assoc.add(first.value);
+      assocVia.push(...g.members.map((a) => a.address));
     }
     if (assoc.size > 1) return unknown(`${subnet} has ${assoc.size} route table associations`);
     const explicit = [...assoc][0];
@@ -2341,6 +2538,49 @@ var ModelBuilder = class {
       ...this.ofType("aws_vpc_endpoint").flatMap((r) => this.interfaceEndpoint(r))
     ];
   }
+  natCache;
+  /**
+   * Every aws_nat_gateway in the plan. "You create a public NAT gateway in a public subnet
+   * and must associate an Elastic IP address with the NAT gateway at creation."
+   * https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html
+   */
+  natGateways() {
+    if (this.natCache) return this.natCache;
+    const out = /* @__PURE__ */ new Map();
+    for (const r of this.ofType("aws_nat_gateway").toSorted((a, b) => cmp(a.address, b.address))) {
+      const connectivity = isUnknown(r, ["connectivity_type"]) ? unknown(`${r.address}: connectivity_type is unknown until apply`) : known(str(r.values.connectivity_type) ?? "public");
+      const noEip = !isNull(r, "allocation_id") ? known(void 0) : known(`${r.address} has no Elastic IP (allocation_id)`);
+      const fail = (why) => ({ address: r.address, connectivity, noEip, subnet: unknown(why), subnetCidr: unknown(why), vpc: unknown(why), nacl: unknown(why), routeTable: unknown(why) });
+      if (r.values.availability_mode === "regional") {
+        out.set(r.address, fail(`${r.address} is a regional NAT gateway, which is not modeled yet`));
+        continue;
+      }
+      if (isNull(r, "subnet_id")) {
+        out.set(r.address, fail(`${r.address} has no subnet`));
+        continue;
+      }
+      const sub = this.refTo(r, "subnet_id", "aws_subnet");
+      const s = sub.ok ? this.get(sub.value) : void 0;
+      if (!sub.ok || !s) {
+        out.set(r.address, fail(sub.ok ? `${sub.value} is not in this plan` : sub.reason));
+        continue;
+      }
+      const vpcRef = this.refTo(s, "vpc_id", "aws_vpc");
+      const vpc = vpcRef.ok ? this.vpc(vpcRef.value) : unknown(vpcRef.reason);
+      out.set(r.address, {
+        address: r.address,
+        connectivity,
+        noEip,
+        subnet: known(s.address),
+        subnetCidr: subnetCidrOf(s),
+        vpc,
+        nacl: vpcRef.ok ? this.subnetNacl(s.address, vpcRef.value) : unknown(vpcRef.reason),
+        routeTable: vpc.ok ? this.subnetRouteTable(s.address, vpc.value) : unknown(vpc.reason)
+      });
+    }
+    this.natCache = out;
+    return out;
+  }
   fail(r, reason) {
     return { address: r.address, type: r.type, vpc: unknown(reason), subnet: unknown(reason), subnetCidr: unknown(reason), publicIp: unknown(reason), securityGroups: unknown(reason), nacl: unknown(reason), routeTable: unknown(reason) };
   }
@@ -2365,6 +2605,7 @@ var ModelBuilder = class {
       routeTable: this.subnetRouteTable(subnet, vpc.value),
       az: azOf(s),
       transit: this.transit(),
+      ...this.opts.egress ? { nats: this.natGateways() } : {},
       ...placement ? { placement } : {},
       via
     };
@@ -3305,6 +3546,316 @@ function azureCuts(vm) {
   return cuts;
 }
 
+// ../engine/src/egress.ts
+var EGRESS_SOURCES = /* @__PURE__ */ new Set(["aws_instance", "aws_ecs_service"]);
+var SG_DOC2 = "https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html";
+var NACL_DOC2 = "https://docs.aws.amazon.com/vpc/latest/userguide/vpc-network-acls.html";
+var DOC6 = {
+  "source-security-group": SG_DOC2,
+  "source-nacl-outbound": NACL_DOC2,
+  "source-route": "https://docs.aws.amazon.com/vpc/latest/userguide/route-tables-priority.html",
+  "public-ip": "https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Internet_Gateway.html",
+  "nat-gateway": "https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html",
+  "source-nacl-inbound": "https://docs.aws.amazon.com/vpc/latest/userguide/custom-network-acl.html#nacl-ephemeral-ports"
+};
+var absent6 = { verdict: "absent", sources: [], hops: [], reason: "the resource does not exist on this side of the plan" };
+var protoMatches6 = (rule, p) => rule === "all" || rule === p;
+var cidrList = (set) => {
+  const list = setToCidrs(set);
+  return list.length > 6 ? `${list.slice(0, 6).join(", ")} and ${list.length - 6} more` : list.join(", ");
+};
+function ephemeral(rules, addrs, p) {
+  let full = addrs;
+  let some = EMPTY;
+  const texts = /* @__PURE__ */ new Set();
+  for (const seg of segment(EPHEMERAL, rules.map((r) => r.ports))) {
+    const r = naclEval(rules, addrs, p, seg);
+    full = intersect(full, r.allowed);
+    some = union(some, r.allowed);
+    r.texts.forEach((t) => texts.add(t));
+  }
+  return { full, some, text: [...texts].join("; ") };
+}
+function routeSplit(table, routes, addrs, igw) {
+  const sorted = routes.toSorted((a, b) => b.prefix - a.prefix);
+  const out = { igw: EMPTY, nat: /* @__PURE__ */ new Map(), undecided: EMPTY, why: [], texts: [], denied: [] };
+  let remaining = addrs;
+  for (const r of sorted.filter((x) => x.listUnresolved)) {
+    out.why.push(`${r.text}: ${r.listUnresolved}`);
+  }
+  for (const [i, route] of sorted.entries()) {
+    const m = intersect(remaining, route.cidr);
+    if (isEmpty(m)) continue;
+    if (sorted.some((o, j) => j !== i && equals(o.cidr, route.cidr))) return `${table.resource} has more than one route for the same destination`;
+    out.texts.push(route.text);
+    const t = route.target;
+    if (t.kind === "igw" && t.address === igw) out.igw = union(out.igw, m);
+    else if (t.kind === "igw") {
+      out.undecided = union(out.undecided, m);
+      out.why.push(`${route.text}: ${t.address} is not attached to this VPC in the plan`);
+    } else if (t.kind === "drop" && t.nat) {
+      if (!t.nat.ok) {
+        out.undecided = union(out.undecided, m);
+        out.why.push(t.nat.reason);
+      } else out.nat.set(t.nat.value, union(out.nat.get(t.nat.value) ?? EMPTY, m));
+    } else if (t.kind === "drop" && t.peering !== void 0) {
+      out.undecided = union(out.undecided, m);
+      out.why.push(`${route.text}: traffic through a vpc peering connection is not modeled yet`);
+    } else if (t.kind === "drop") out.denied.push(`${route.text}: ${t.why}`);
+    else if (t.kind === "local") out.denied.push(`${route.text}: the local route stays inside the VPC`);
+    else {
+      out.undecided = union(out.undecided, m);
+      out.why.push(t.kind === "unknown" ? t.reason : `${route.text}: traffic through a ${t.text} is not modeled yet`);
+    }
+    remaining = subtract(remaining, m);
+  }
+  if (!isEmpty(remaining)) out.denied.push(equals(remaining, addrs) ? `${table.resource} has no route to the internet` : `${table.resource} has no route for ${cidrList(remaining)}`);
+  return out;
+}
+function natLeg(ep, nat, dests, p, ports) {
+  const deny = (rule) => ({ allowed: EMPTY, decision: "deny", rule });
+  const unknown4 = (rule) => ({ allowed: EMPTY, decision: "unknown", rule, undecided: rule });
+  if (!nat.connectivity.ok) return unknown4(nat.connectivity.reason);
+  if (!nat.subnet.ok) return unknown4(nat.subnet.reason);
+  if (nat.connectivity.value === "private") {
+    if (!nat.routeTable.ok) return unknown4(nat.routeTable.reason);
+    const t = nat.routeTable.value;
+    if (!t.routes.ok) return unknown4(t.routes.reason);
+    const vpcIgw = nat.vpc.ok && nat.vpc.value.igw.ok ? nat.vpc.value.igw.value : void 0;
+    const sp = routeSplit(t, t.routes.value, dests, vpcIgw);
+    if (typeof sp === "string") return unknown4(sp);
+    if (!isEmpty(sp.undecided) || sp.why.length) return unknown4(`${nat.address} is a private NAT gateway; ${sp.why.join("; ")}`);
+    return deny(`${nat.address} is a private NAT gateway: it has no public address, and the internet gateway drops its traffic`);
+  }
+  if (!nat.noEip.ok) return unknown4(nat.noEip.reason);
+  if (nat.noEip.value) return unknown4(`${nat.noEip.value}; AWS requires one for a public NAT gateway`);
+  if (!nat.nacl.ok) return unknown4(nat.nacl.reason);
+  if (!nat.vpc.ok) return unknown4(nat.vpc.reason);
+  const acl = nat.nacl.value;
+  if (!acl.ingress.ok) return unknown4(acl.ingress.reason);
+  if (!acl.egress.ok) return unknown4(acl.egress.reason);
+  const texts = [];
+  const sameSubnet = ep.subnet.ok && ep.subnet.value === nat.subnet.value;
+  if (!sameSubnet) {
+    if (!ep.subnetCidr.ok) return unknown4(ep.subnetCidr.reason);
+    const own = ep.subnetCidr.value;
+    const reqIn = naclEval(acl.ingress.value, own, p, ports);
+    if (!equals(reqIn.allowed, own)) return isEmpty(reqIn.allowed) ? deny(`${acl.resource} denies ${p}/${formatPorts([ports])} from the subnet of ${ep.address}: ${reqIn.texts.join("; ")}`) : unknown4(`${acl.resource} allows ${p}/${formatPorts([ports])} from only part of the subnet of ${ep.address}, and its address is not known before apply`);
+    const resOut = ephemeral(acl.egress.value, own, p);
+    if (!equals(resOut.full, own)) return isEmpty(resOut.some) ? deny(`${acl.resource} denies the response to the subnet of ${ep.address}: ${resOut.text}`) : unknown4(`${acl.resource} allows the response to the subnet of ${ep.address} only for some ports or addresses`);
+    texts.push(...reqIn.texts, resOut.text);
+  }
+  const reqOut = naclEval(acl.egress.value, dests, p, ports);
+  const resIn = ephemeral(acl.ingress.value, reqOut.allowed, p);
+  const passed = resIn.full;
+  texts.push(...reqOut.texts, resIn.text);
+  if (isEmpty(reqOut.allowed) || isEmpty(resIn.some)) return deny(`${acl.resource} on the NAT gateway's subnet denies the request or the response: ${texts.filter(Boolean).join("; ")}`);
+  if (isEmpty(passed)) return unknown4(`${acl.resource} on the NAT gateway's subnet allows the response only on some ports in ${formatPorts(EPHEMERAL)}; the result depends on the port the NAT gateway picks`);
+  if (!nat.routeTable.ok) return unknown4(nat.routeTable.reason);
+  const table = nat.routeTable.value;
+  if (!table.routes.ok) return unknown4(table.routes.reason);
+  const vpc = nat.vpc.value;
+  const igw = vpc.igw.ok ? vpc.igw.value : void 0;
+  if (!vpc.igw.ok) return unknown4(vpc.igw.reason);
+  const split = routeSplit(table, table.routes.value, passed, igw);
+  if (typeof split === "string") return unknown4(split);
+  texts.push(...split.texts);
+  const doubt = [...split.why, ...[...split.nat.keys()].map((k) => `${table.resource} sends traffic from ${nat.address} to another NAT gateway, ${k}`)];
+  const undecided = [...split.nat.values()].reduce(union, split.undecided);
+  if (isEmpty(split.igw)) return isEmpty(undecided) && !split.why.length ? deny(`${nat.address}: ${split.denied.join("; ") || `${table.resource} has no route to an internet gateway`}`) : unknown4(doubt.join("; "));
+  const someOnly = subtract(intersect(resIn.some, reqOut.allowed), passed);
+  const notes = [...doubt.length ? [`${cidrList(undecided)}: ${doubt.join("; ")}`] : [], ...!isEmpty(someOnly) ? [`responses from ${cidrList(someOnly)} pass ${acl.resource} only on some ephemeral ports`] : []];
+  return { allowed: split.igw, decision: equals(split.igw, dests) ? "allow" : "partial", rule: [...new Set([`${nat.address} (public, ${nat.subnet.value})`, ...texts].filter(Boolean))].join("; "), ...notes.length ? { undecided: notes.join("; ") } : {} };
+}
+function evaluateEgress(ep, p, ports) {
+  if (!ep) return absent6;
+  const hops = [];
+  const universe = internetOf(ep);
+  const portText = `${p}/${formatPorts([ports])}`;
+  const undecided = [];
+  const add = (hop, resource, decision, rule) => hops.push({ hop, resource, decision, rule, doc: DOC6[hop] ?? SG_DOC2 });
+  const stop = (verdict, reason) => ({ verdict, sources: [], hops, reason });
+  const unknownAt = (hop, resource, reason) => {
+    add(hop, resource, "unknown", reason);
+    return stop("unknown", reason);
+  };
+  const denyAt = (hop, resource, rule, reason = rule) => {
+    add(hop, resource, "deny", rule);
+    return stop("blocked", reason);
+  };
+  if (!ep.securityGroups.ok) return unknownAt("source-security-group", ep.address, ep.securityGroups.reason);
+  const groups = ep.securityGroups.value;
+  const names = groups.map((g) => g.address).join(", ") || "no security groups";
+  let dests = EMPTY;
+  const sgTexts = [];
+  const sgDoubt = [];
+  for (const g of groups) {
+    if (!g.egress.ok) return unknownAt("source-security-group", g.address, g.egress.reason);
+    for (const rule of g.egress.value) {
+      if (!protoMatches6(rule.protocol, p) || !contains(rule.ports, [ports])) continue;
+      if (rule.listUnresolved) sgDoubt.push(`${rule.text}: ${rule.listUnresolved}`);
+      const m = intersect(rule.sources, universe);
+      if (isEmpty(m)) continue;
+      dests = union(dests, m);
+      sgTexts.push(rule.text);
+    }
+  }
+  if (isEmpty(dests)) return sgDoubt.length ? unknownAt("source-security-group", names, sgDoubt.join("; ")) : denyAt("source-security-group", names, `no egress rule of ${names} allows ${portText} to the internet`);
+  if (sgDoubt.length) undecided.push(`destinations in ${sgDoubt.join("; ")}`);
+  add("source-security-group", names, equals(dests, universe) ? "allow" : "partial", sgTexts.join("; "));
+  if (!ep.nacl.ok) return unknownAt("source-nacl-outbound", ep.subnet.ok ? ep.subnet.value : ep.address, ep.nacl.reason);
+  const acl = ep.nacl.value;
+  if (!acl.egress.ok) return unknownAt("source-nacl-outbound", acl.resource, acl.egress.reason);
+  const out = naclEval(acl.egress.value, dests, p, ports);
+  if (isEmpty(out.allowed)) return denyAt("source-nacl-outbound", acl.resource, out.texts.join("; "), `${acl.resource} denies ${portText} to the internet`);
+  add("source-nacl-outbound", acl.resource, equals(out.allowed, dests) ? "allow" : "partial", out.texts.join("; "));
+  dests = out.allowed;
+  if (!ep.routeTable.ok) return unknownAt("source-route", ep.subnet.ok ? ep.subnet.value : ep.address, ep.routeTable.reason);
+  const table = ep.routeTable.value;
+  if (!table.routes.ok) return unknownAt("source-route", table.resource, table.routes.reason);
+  if (!ep.vpc.ok) return unknownAt("source-route", ep.address, ep.vpc.reason);
+  if (!ep.vpc.value.igw.ok) return unknownAt("source-route", ep.vpc.value.address, ep.vpc.value.igw.reason);
+  const split = routeSplit(table, table.routes.value, dests, ep.vpc.value.igw.value);
+  if (typeof split === "string") return unknownAt("source-route", table.resource, split);
+  const routed = [...split.nat.values()].reduce(union, split.igw);
+  if (isEmpty(routed)) {
+    if (!isEmpty(split.undecided) || split.why.length) return unknownAt("source-route", table.resource, split.why.join("; "));
+    return denyAt("source-route", table.resource, split.denied.join("; ") || `${table.resource} has no route to the internet`);
+  }
+  if (!isEmpty(split.undecided) || split.why.length) undecided.push(`${isEmpty(split.undecided) ? "some destinations" : cidrList(split.undecided)}: ${split.why.join("; ")}`);
+  add("source-route", table.resource, equals(routed, dests) ? "allow" : "partial", split.texts.join("; "));
+  let reached = EMPTY;
+  const failed = [];
+  if (!isEmpty(split.igw)) {
+    if (!ep.publicIp.ok) failed.push({ hop: "public-ip", resource: ep.address, decision: "unknown", rule: ep.publicIp.reason });
+    else if (!ep.publicIp.value) failed.push({ hop: "public-ip", resource: ep.address, decision: "deny", rule: `${ep.address} has no public IPv4 address, so the internet gateway does not carry its traffic` });
+    else {
+      add("public-ip", ep.address, "allow", ep.publicIp.value);
+      reached = union(reached, split.igw);
+    }
+  }
+  for (const [address, set] of [...split.nat.entries()].toSorted(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    const nat = ep.nats?.get(address);
+    if (!nat) {
+      failed.push({ hop: "nat-gateway", resource: address, decision: "unknown", rule: `${address} is not in this plan` });
+      continue;
+    }
+    const leg = natLeg(ep, nat, set, p, ports);
+    if (leg.decision === "deny" || leg.decision === "unknown") failed.push({ hop: "nat-gateway", resource: address, decision: leg.decision, rule: leg.rule });
+    else {
+      add("nat-gateway", address, leg.decision, leg.rule);
+      reached = union(reached, leg.allowed);
+      if (leg.undecided) undecided.push(leg.undecided);
+    }
+  }
+  if (isEmpty(reached)) {
+    for (const f of failed) add(f.hop, f.resource, f.decision, f.rule);
+    const why = [...failed.map((f) => f.rule), ...!isEmpty(split.undecided) ? [`${cidrList(split.undecided)}: ${split.why.join("; ")}`] : []].join("; ");
+    return stop(failed.some((f) => f.decision === "unknown") || !isEmpty(split.undecided) ? "unknown" : "blocked", why);
+  }
+  for (const f of failed) if (f.decision === "unknown") undecided.push(f.rule);
+  if (!acl.ingress.ok) return unknownAt("source-nacl-inbound", acl.resource, acl.ingress.reason);
+  const back = ephemeral(acl.ingress.value, reached, p);
+  if (isEmpty(back.some)) return denyAt("source-nacl-inbound", acl.resource, back.text, `${acl.resource} denies the response from the internet on the ephemeral ports`);
+  if (isEmpty(back.full)) {
+    add("source-nacl-inbound", acl.resource, "unknown", back.text);
+    return stop("unknown", `${acl.resource} allows the response only on some ephemeral ports in ${formatPorts(EPHEMERAL)}; the result depends on the operating system of ${ep.address}`);
+  }
+  const someOnly = subtract(back.some, back.full);
+  if (!isEmpty(someOnly)) undecided.push(`responses from ${cidrList(someOnly)} pass ${acl.resource} only on some ephemeral ports`);
+  add("source-nacl-inbound", acl.resource, equals(back.full, reached) ? "allow" : "partial", back.text);
+  return { verdict: "allowed", sources: equals(back.full, universe) ? ["internet"] : setToCidrs(back.full), hops, reason: undecided.join("; ") };
+}
+function egressPorts(ep, p) {
+  if (!ep || !EGRESS_SOURCES.has(ep.type)) return EMPTY;
+  if (!ep.securityGroups.ok || ep.securityGroups.value.some((g) => !g.egress.ok)) return ALL_PORTS;
+  const universe = internetOf(ep);
+  let ports = EMPTY;
+  for (const g of ep.securityGroups.value) {
+    if (!g.egress.ok) continue;
+    for (const rule of g.egress.value) if (protoMatches6(rule.protocol, p) && (rule.listUnresolved || !isEmpty(intersect(rule.sources, universe)))) ports = union(ports, rule.ports);
+  }
+  return ports;
+}
+function egressCuts(ep) {
+  if (!ep) return [];
+  const cuts = [];
+  if (ep.securityGroups.ok) {
+    for (const g of ep.securityGroups.value) if (g.egress.ok) cuts.push(...g.egress.value.map((r) => r.ports));
+  }
+  if (ep.nacl.ok && ep.nacl.value.egress.ok) cuts.push(...ep.nacl.value.egress.value.map((r) => r.ports));
+  for (const nat of ep.nats?.values() ?? []) {
+    if (!nat.nacl.ok) continue;
+    if (nat.nacl.value.egress.ok) cuts.push(...nat.nacl.value.egress.value.map((r) => r.ports));
+    if (nat.nacl.value.ingress.ok) cuts.push(...nat.nacl.value.ingress.value.map((r) => r.ports));
+  }
+  return cuts;
+}
+
+// ../engine/src/transport.ts
+var ALB_DOC = "https://docs.aws.amazon.com/elasticloadbalancing/latest/application/describe-ssl-policies.html";
+var NLB_DOC = "https://docs.aws.amazon.com/elasticloadbalancing/latest/network/describe-ssl-policies.html";
+var API_DEFAULT_POLICY = "ELBSecurityPolicy-2016-08";
+var LISTENER_TYPE = "aws_lb_listener";
+var LB_TYPE = "aws_lb";
+function listenersOf(s, lb) {
+  const out = [];
+  for (const r of s.resources.values()) {
+    if (r.type !== LISTENER_TYPE) continue;
+    if (isNull(r, "load_balancer_arn")) continue;
+    const ref = resolveRef(s, r, "load_balancer_arn", LB_TYPE);
+    if (ref.kind === "external") continue;
+    if (ref.kind === "unknown") return { unknown: `${r.address}: the load balancer of this listener is unknown until apply` };
+    if (ref.address === lb.address) out.push(r);
+  }
+  return { listeners: out.toSorted((a, b) => cmp(a.address, b.address)) };
+}
+var protocolsOf = (proto) => proto === "UDP" ? ["udp"] : proto === "TCP_UDP" ? ["tcp", "udp"] : ["tcp"];
+var unknownTransport = (reason, doc) => ({ listener: "", protocol: "", policy: "", keyExchange: "unknown", reason, doc });
+function transportOn(s, target, protocol, ports) {
+  const lb = s.resources.get(target);
+  if (!lb || lb.type !== LB_TYPE) return void 0;
+  const doc = lb.values.load_balancer_type === "network" ? NLB_DOC : ALB_DOC;
+  const linked = listenersOf(s, lb);
+  if ("unknown" in linked) return unknownTransport(linked.unknown, doc);
+  if (!linked.listeners.length) return void 0;
+  if (!/^\d+$/.test(ports)) return unknownTransport(`the path covers ports ${ports}, not one listener port`, doc);
+  const port = Number(ports);
+  for (const l of linked.listeners) {
+    if (isUnknown(l, ["port"]) || isUnknown(l, ["protocol"])) return unknownTransport(`${l.address}: port or protocol is unknown until apply`, doc);
+  }
+  for (const l of linked.listeners) {
+    if (Number(l.values.port) !== port) continue;
+    const proto = String(l.values.protocol ?? "").toUpperCase();
+    if (!protocolsOf(proto).includes(protocol)) continue;
+    const base = { listener: l.address, protocol: proto, doc };
+    if (proto === "HTTP") return { ...base, policy: "", keyExchange: "none", reason: `${l.address} is an HTTP listener: traffic is not encrypted at the load balancer` };
+    if (proto !== "HTTPS" && proto !== "TLS") return { ...base, policy: "", keyExchange: "not-terminated", reason: `${l.address} is a ${proto} listener: the load balancer does not terminate TLS; any TLS is between the client and the targets` };
+    const policy = l.values.ssl_policy;
+    if (isUnknown(l, ["ssl_policy"]) || typeof policy !== "string" || policy === "") {
+      if (l.configured.has("ssl_policy")) return { ...base, policy: "", keyExchange: "unknown", reason: `${l.address} ssl_policy is known only after apply` };
+      return { ...base, policy: API_DEFAULT_POLICY, keyExchange: "classical", reason: `${l.address} sets no ssl_policy, so AWS uses ${API_DEFAULT_POLICY}: classical key exchange only` };
+    }
+    if (policy.includes("-PQ-")) return { ...base, policy, keyExchange: "hybrid-pq", reason: `${l.address} uses ${policy}: hybrid post-quantum key exchange (ML-KEM with a classical key exchange)` };
+    return { ...base, policy, keyExchange: "classical", reason: `${l.address} uses ${policy}: classical key exchange only` };
+  }
+  return void 0;
+}
+function withTransport(paths, before, after) {
+  return paths.map((p) => {
+    if (p.from !== "internet") return p;
+    const b = transportOn(before, p.to, p.protocol, p.ports);
+    const a = transportOn(after, p.to, p.protocol, p.ports);
+    if (!b && !a) return p;
+    return { ...p, transport: { ...b ? { before: b } : {}, ...a ? { after: a } : {} } };
+  });
+}
+function transportWeakened(p) {
+  const b = p.transport?.before?.keyExchange;
+  const a = p.transport?.after?.keyExchange;
+  return b === "hybrid-pq" && a !== void 0 && a !== "hybrid-pq";
+}
+
 // ../engine/src/types.ts
 var RESULT_FORMAT = "0.2";
 
@@ -3314,6 +3865,7 @@ var MAX_SEGMENTS = 1e6;
 var MAX_PAIRS = 25e6;
 var MAX_PLAN_CHARS = 256 * 1024 * 1024;
 var isStackOverflow = (e) => e instanceof RangeError && /call stack/i.test(e.message);
+var ENGINE_VERSION = "0.5.1";
 var PROTOCOLS = ["tcp", "udp"];
 var arr2 = (v) => Array.isArray(v) ? v : [];
 var MODELED = /* @__PURE__ */ new Set([
@@ -3374,14 +3926,18 @@ function changeOf(before, after) {
   if (a === "allowed" && b === "allowed") return "changed";
   return "unchanged";
 }
-function endpointsOf(snap) {
+function endpointsOf(snap, egress) {
   const out = /* @__PURE__ */ new Map();
-  for (const e of new ModelBuilder(snap).endpoints()) out.set(e.address, [...out.get(e.address) ?? [], e]);
+  for (const e of new ModelBuilder(snap, { egress }).endpoints()) out.set(e.address, [...out.get(e.address) ?? [], e]);
   return out;
 }
 function evaluateAll(list, p, ports) {
   if (!list?.length) return evaluate(void 0, p, ports);
   return combine(list.map((e) => evaluate(e, p, ports)), list.map((e) => e.subnet.ok ? e.subnet.value : "unknown subnet"), list[0]?.placement);
+}
+function evaluateEgressAll(list, p, ports) {
+  if (!list?.length) return evaluateEgress(void 0, p, ports);
+  return combine(list.map((e) => evaluateEgress(e, p, ports)), list.map((e) => e.subnet.ok ? e.subnet.value : "unknown subnet"), list[0]?.placement);
 }
 function evaluateAll6(list, p, ports) {
   if (!list?.length) return evaluate6(void 0, p, ports);
@@ -3443,14 +3999,22 @@ function notesFor(before, after) {
 }
 function analyze(plan, limits = {}) {
   try {
-    return analyzePlan(plan, { paths: 0, segments: 0, pairs: 0, maxPaths: limits.maxPaths ?? MAX_PATHS, maxSegments: limits.maxSegments ?? MAX_SEGMENTS, maxPairs: limits.maxPairs ?? MAX_PAIRS });
+    return analyzePlan(plan, { paths: 0, segments: 0, pairs: 0, maxPaths: limits.maxPaths ?? MAX_PATHS, maxSegments: limits.maxSegments ?? MAX_SEGMENTS, maxPairs: limits.maxPairs ?? MAX_PAIRS, egress: limits.egress === true });
   } catch (e) {
     if (isStackOverflow(e)) throw new PlanError("The plan is nested too deeply to analyze.");
     throw e;
   }
 }
 var MAX_VARIANTS = 8;
-var signature = (r) => JSON.stringify(r.paths.map(({ before, after, ...path }) => ({ ...path, before: { verdict: before.verdict, sources: before.sources }, after: { verdict: after.verdict, sources: after.sources } })));
+var signature = (r) => JSON.stringify(
+  r.paths.map(({ before, after, transport, ...path }) => ({
+    ...path,
+    before: { verdict: before.verdict, sources: before.sources },
+    after: { verdict: after.verdict, sources: after.sources },
+    // Transport reasons name the listener that was tried; compare only what it decides.
+    transport: [transport?.before, transport?.after].map((t) => t ? [t.keyExchange, t.protocol, t.policy] : null)
+  }))
+);
 function analyzePlan(plan, budget) {
   const base = run(plan, budget, /* @__PURE__ */ new Map());
   if (!base.ambiguous.size || base.result.summary.unknown === 0) return base.result;
@@ -3497,9 +4061,11 @@ function run(plan, budget, pins) {
     if (budget.paths > budget.maxPaths) throw new PlanError(`The plan has more than ${budget.maxPaths.toLocaleString("en-US")} paths to report. Split the plan, or narrow the security group rules that connect so many resources.`);
     return out;
   };
-  const { before, after } = parsePlan(plan, pins);
-  const epBefore = endpointsOf(before);
-  const epAfter = endpointsOf(after);
+  const { before, after, recorded } = parsePlan(plan, pins);
+  const epBefore = endpointsOf(before, budget.egress);
+  const epAfter = endpointsOf(after, budget.egress);
+  const epSaved = recorded ? endpointsOf(recorded, budget.egress) : void 0;
+  const savedCuts = (address, f) => (epSaved?.get(address) ?? []).flatMap(f);
   const addresses = [.../* @__PURE__ */ new Set([...epBefore.keys(), ...epAfter.keys()])].toSorted(cmp);
   const paths = [];
   for (const address of addresses) {
@@ -3513,8 +4079,10 @@ function run(plan, budget, pins) {
         toType: (a ?? b)?.[0]?.type ?? "",
         candidates: (p) => union(unionOf(b, (e) => exposedPorts(e, p)), unionOf(a, (e) => exposedPorts(e, p))),
         cuts: [...(b ?? []).flatMap(portCuts), ...(a ?? []).flatMap(portCuts)],
+        recordedCuts: savedCuts(address, portCuts),
         before: (p, seg) => evaluateAll(b, p, seg),
         after: (p, seg) => evaluateAll(a, p, seg),
+        ...epSaved ? { recorded: (p, seg) => evaluateAll(epSaved.get(address), p, seg) } : {},
         risk: () => deleteFirst(a, after)
       })
     );
@@ -3532,8 +4100,10 @@ function run(plan, budget, pins) {
         toType: (a ?? b)?.[0]?.type ?? "",
         candidates: (p) => union(ports6(b, p), ports6(a, p)),
         cuts: [...(b ?? []).flatMap(portCuts), ...(a ?? []).flatMap(portCuts)],
+        recordedCuts: savedCuts(address, portCuts),
         before: (p, seg) => evaluateAll6(b, p, seg),
         after: (p, seg) => evaluateAll6(a, p, seg),
+        ...epSaved ? { recorded: (p, seg) => evaluateAll6(epSaved.get(address), p, seg) } : {},
         risk: () => deleteFirst(a, after)
       })
     );
@@ -3557,9 +4127,34 @@ function run(plan, budget, pins) {
           toType: (ta ?? tb)?.[0]?.type ?? "",
           candidates: refs,
           cuts: [...fb ?? [], ...fa ?? [], ...tb ?? [], ...ta ?? []].flatMap(internalCuts),
+          recordedCuts: [...epSaved?.get(from) ?? [], ...epSaved?.get(to) ?? []].flatMap(internalCuts),
           before: (p, seg) => evaluatePairs(fb, tb, p, seg),
           after: (p, seg) => evaluatePairs(fa, ta, p, seg),
+          ...epSaved ? { recorded: (p, seg) => evaluatePairs(epSaved.get(from), epSaved.get(to), p, seg) } : {},
           risk: () => [.../* @__PURE__ */ new Set([...deleteFirst(fa, after, false), ...deleteFirst(ta, after, false)])].toSorted(cmp)
+        })
+      );
+    }
+  }
+  if (budget.egress) {
+    for (const address of addresses) {
+      const b = epBefore.get(address);
+      const a = epAfter.get(address);
+      paths.push(
+        ...pathsOf({
+          id: `${address}->internet`,
+          from: address,
+          fromType: (a ?? b)?.[0]?.type ?? "",
+          direction: "outbound",
+          to: "internet",
+          toType: "internet",
+          candidates: (p) => [...b ?? [], ...a ?? []].map((e) => egressPorts(e, p)).reduce(union, []),
+          cuts: [...b ?? [], ...a ?? []].flatMap(egressCuts),
+          recordedCuts: (epSaved?.get(address) ?? []).flatMap(egressCuts),
+          before: (p, seg) => evaluateEgressAll(b, p, seg),
+          after: (p, seg) => evaluateEgressAll(a, p, seg),
+          ...epSaved ? { recorded: (p, seg) => evaluateEgressAll(epSaved.get(address), p, seg) } : {},
+          risk: () => []
         })
       );
     }
@@ -3567,6 +4162,7 @@ function run(plan, budget, pins) {
   const vmsOf = (snap) => new Map(new GcpModel(snap).vms().map((v) => [v.address, v]));
   const vmBefore = vmsOf(before);
   const vmAfter = vmsOf(after);
+  const vmSaved = recorded ? vmsOf(recorded) : void 0;
   for (const address of [.../* @__PURE__ */ new Set([...vmBefore.keys(), ...vmAfter.keys()])].toSorted(cmp)) {
     const b = vmBefore.get(address);
     const a = vmAfter.get(address);
@@ -3579,8 +4175,10 @@ function run(plan, budget, pins) {
         toType: (a ?? b)?.type ?? "",
         candidates: (p) => union(gcpExposed(b, p), gcpExposed(a, p)),
         cuts: [...gcpCuts(b), ...gcpCuts(a)],
+        recordedCuts: vmSaved ? gcpCuts(vmSaved.get(address)) : [],
         before: (p, seg) => evaluateGcp(b, p, seg),
         after: (p, seg) => evaluateGcp(a, p, seg),
+        ...vmSaved ? { recorded: (p, seg) => evaluateGcp(vmSaved.get(address), p, seg) } : {},
         risk: () => []
       })
     );
@@ -3588,6 +4186,7 @@ function run(plan, budget, pins) {
   const azOf2 = (snap) => new Map(new AzureModel(snap).vms().map((v) => [v.address, v]));
   const azBefore = azOf2(before);
   const azAfter = azOf2(after);
+  const azSaved = recorded ? azOf2(recorded) : void 0;
   for (const address of [.../* @__PURE__ */ new Set([...azBefore.keys(), ...azAfter.keys()])].toSorted(cmp)) {
     const b = azBefore.get(address);
     const a = azAfter.get(address);
@@ -3600,8 +4199,10 @@ function run(plan, budget, pins) {
         toType: (a ?? b)?.type ?? "",
         candidates: (p) => union(azureExposed(b, p), azureExposed(a, p)),
         cuts: [...azureCuts(b), ...azureCuts(a)],
+        recordedCuts: azSaved ? azureCuts(azSaved.get(address)) : [],
         before: (p, seg) => evaluateAzure(b, p, seg),
         after: (p, seg) => evaluateAzure(a, p, seg),
+        ...azSaved ? { recorded: (p, seg) => evaluateAzure(azSaved.get(address), p, seg) } : {},
         risk: () => []
       })
     );
@@ -3612,7 +4213,7 @@ function run(plan, budget, pins) {
   const merged = /* @__PURE__ */ new Map();
   for (const n of notes) merged.set(n.resource, [.../* @__PURE__ */ new Set([...merged.get(n.resource) ?? [], n.message])]);
   const unique = [...merged.entries()].map(([resource, messages]) => ({ resource, message: messages.toSorted(cmp).join("; ") })).toSorted((x, y) => cmp(x.resource, y.resource));
-  return { result: { format: RESULT_FORMAT, summary, paths, notes: unique }, ambiguous: new Map([...before.ambiguous, ...after.ambiguous]) };
+  return { result: { format: RESULT_FORMAT, summary, paths: withTransport(paths, before, after), notes: unique }, ambiguous: new Map([...before.ambiguous, ...after.ambiguous]) };
 }
 function pairPorts(a, t, p) {
   let out = [];
@@ -3647,17 +4248,45 @@ function pathsWithin(spec, budget) {
       if (!run3) return;
       const ports = formatPorts([run3.ports]);
       const risk = run3.before.verdict === "allowed" && run3.after.verdict === "allowed" ? spec.risk() : [];
-      out.push({ id: `${spec.id}:${p}:${ports}`, from: spec.from, ...spec.fromType !== void 0 ? { fromType: spec.fromType } : {}, ...spec.family ? { family: spec.family } : {}, ...spec.provider ? { provider: spec.provider } : {}, to: spec.to, toType: spec.toType, protocol: p, ports, change: changeOf(run3.before, run3.after), before: run3.before, after: run3.after, ...risk.length ? { outageRisk: risk } : {} });
+      const drift = run3.drift ? { drift: { verdict: run3.drift.verdict, sources: run3.drift.sources } } : {};
+      out.push({ id: `${spec.id}:${p}:${ports}`, from: spec.from, ...spec.fromType !== void 0 ? { fromType: spec.fromType } : {}, ...spec.direction ? { direction: spec.direction } : {}, ...spec.family ? { family: spec.family } : {}, ...spec.provider ? { provider: spec.provider } : {}, to: spec.to, toType: spec.toType, protocol: p, ports, change: changeOf(run3.before, run3.after), before: run3.before, after: run3.after, ...drift, ...risk.length ? { outageRisk: risk } : {} });
       run3 = void 0;
     };
-    for (const seg of segment(spec.candidates(p), spec.cuts)) {
+    const check = () => {
       if (++budget.segments > budget.maxSegments) throw new PlanError(`The plan needs more than ${budget.maxSegments.toLocaleString("en-US")} port checks. A security group or network ACL has far more rules than AWS allows; reduce them.`);
+    };
+    const driftOf = (seg, ob) => {
+      const or = spec.recorded?.(p, seg);
+      return or && (or.verdict !== ob.verdict || ob.verdict === "allowed" && JSON.stringify(or.sources) !== JSON.stringify(ob.sources)) ? or : void 0;
+    };
+    for (const seg of segment(spec.candidates(p), spec.cuts)) {
+      check();
       const ob = spec.before(p, seg);
       const oa = spec.after(p, seg);
-      if (run3 && run3.ports[1] + 1 === seg[0] && JSON.stringify([run3.before, run3.after]) === JSON.stringify([ob, oa])) run3.ports = [run3.ports[0], seg[1]];
-      else {
-        flush();
-        run3 = { ports: seg, before: ob, after: oa };
+      let parts = [{ seg, ob, oa }];
+      if (spec.recorded) {
+        const subs = segment([seg], spec.recordedCuts ?? []);
+        const ods = subs.map((sub, i) => {
+          if (i > 0) check();
+          return driftOf(sub, subs.length === 1 ? ob : spec.before(p, sub));
+        });
+        if (ods.some(Boolean)) {
+          parts = [];
+          subs.forEach((sub, i) => {
+            const od = ods[i];
+            const last = parts.at(-1);
+            if (last && JSON.stringify([last.od?.verdict, last.od?.sources]) === JSON.stringify([od?.verdict, od?.sources])) last.seg = [last.seg[0], sub[1]];
+            else parts.push({ seg: sub, ob, oa, ...od ? { od } : {} });
+          });
+          if (parts.length > 1) parts = parts.map((x) => ({ ...x, ob: spec.before(p, x.seg), oa: spec.after(p, x.seg) }));
+        }
+      }
+      for (const x of parts) {
+        if (run3 && run3.ports[1] + 1 === x.seg[0] && JSON.stringify([run3.before, run3.after, run3.drift?.verdict, run3.drift?.sources]) === JSON.stringify([x.ob, x.oa, x.od?.verdict, x.od?.sources])) run3.ports = [run3.ports[0], x.seg[1]];
+        else {
+          flush();
+          run3 = { ports: x.seg, before: x.ob, after: x.oa, ...x.od ? { drift: x.od } : {} };
+        }
       }
     }
     flush();
@@ -3706,7 +4335,274 @@ function sourcesWiden(before, after, family) {
   return !isEmpty(subtract(a, b));
 }
 
+// ../engine/src/lanes.ts
+var COLUMNS = [
+  { key: "source", label: "Internet" },
+  { key: "public-ip", label: "Public IP" },
+  { key: "internet-gateway", label: "Internet gateway" },
+  { key: "nacl-inbound", label: "NACL inbound" },
+  { key: "security-group", label: "Security groups" },
+  { key: "target", label: "Target" },
+  { key: "nacl-outbound", label: "NACL outbound" },
+  { key: "route", label: "Return route" }
+];
+var INTERNAL_COLUMNS = [
+  { key: "source", label: "Source" },
+  { key: "source-security-group", label: "Source SG out" },
+  { key: "source-route", label: "Route" },
+  { key: "source-nacl-outbound", label: "Source NACL out" },
+  { key: "target-nacl-inbound", label: "Target NACL in" },
+  { key: "security-group", label: "Target SG in" },
+  { key: "target", label: "Target" },
+  { key: "target-nacl-outbound", label: "Target NACL out" },
+  { key: "source-nacl-inbound", label: "Source NACL in" },
+  { key: "target-route", label: "Return route" }
+];
+var GCP_COLUMNS = [
+  { key: "source", label: "Internet" },
+  { key: "public-ip", label: "External IP" },
+  { key: "firewall", label: "Firewall rules" },
+  { key: "target", label: "Target" },
+  { key: "route", label: "Return route" }
+];
+var GCP_SQL_COLUMNS = [
+  { key: "source", label: "Internet" },
+  { key: "public-ip", label: "Public IP" },
+  { key: "firewall", label: "Authorized networks" },
+  { key: "target", label: "Target" }
+];
+var AZURE_COLUMNS = [
+  { key: "source", label: "Internet" },
+  { key: "public-ip", label: "Public IP" },
+  { key: "nsg", label: "NSGs (subnet, NIC)" },
+  { key: "target", label: "Target" },
+  { key: "route", label: "Return route" }
+];
+var EGRESS_COLUMNS = [
+  { key: "source", label: "Source" },
+  { key: "source-security-group", label: "Source SG out" },
+  { key: "source-nacl-outbound", label: "NACL out" },
+  { key: "source-route", label: "Route" },
+  { key: "public-ip", label: "Public IP" },
+  { key: "nat-gateway", label: "NAT gateway" },
+  { key: "target", label: "Internet" },
+  { key: "source-nacl-inbound", label: "NACL in (reply)" }
+];
+var isOutbound = (path) => path.direction === "outbound";
+var isInternet = (path) => path.from === "internet";
+var columnsOf = (path) => isOutbound(path) ? EGRESS_COLUMNS : path.provider === "gcp" ? path.toType === "google_sql_database_instance" ? GCP_SQL_COLUMNS : GCP_COLUMNS : path.provider === "azure" ? AZURE_COLUMNS : isInternet(path) ? COLUMNS : INTERNAL_COLUMNS;
+function laneOf(outcome, path) {
+  const COLUMNS2 = columnsOf(path);
+  if (outcome.verdict === "absent") {
+    return { outcome, cells: COLUMNS2.map((c) => ({ state: "absent", resource: c.key === "target" ? path.to : "", rule: "Not in the plan on this side: the plan creates or destroys this resource." })) };
+  }
+  const cells = COLUMNS2.map((col) => {
+    if (col.key === "source" && isOutbound(path)) return { state: "allow", resource: path.from, rule: "Opens the connection from its private address" };
+    if (col.key === "source") return { state: "allow", resource: path.from, rule: sourcesText(outcome.sources, path.family, path.provider) };
+    if (col.key === "target" && isOutbound(path)) {
+      return outcome.verdict === "allowed" ? { state: "allow", resource: "internet", rule: `Reaches ${sourcesText(outcome.sources)} on ${path.protocol}/${path.ports}` } : { state: "not-reached", resource: "internet", rule: outcome.reason };
+    }
+    if (col.key === "target") {
+      return outcome.verdict === "allowed" ? { state: "allow", resource: path.to, rule: `Reachable on ${path.protocol}/${path.ports}` } : { state: "not-reached", resource: path.to, rule: outcome.reason };
+    }
+    const hop = outcome.hops.find((h) => h.hop === col.key);
+    return hop ? { state: hop.decision, resource: hop.resource, rule: hop.rule, doc: hop.doc } : { state: "not-reached", resource: "", rule: "Not checked: an earlier hop already decided the path." };
+  });
+  return { outcome, cells };
+}
+function lanesOf(path) {
+  const COLUMNS2 = columnsOf(path);
+  const before = laneOf(path.before, path);
+  const after = laneOf(path.after, path);
+  const oneSideAbsent = path.before.verdict === "absent" || path.after.verdict === "absent";
+  const changed = COLUMNS2.map((c, i) => {
+    if (c.key === "source" || oneSideAbsent) return false;
+    const b = before.cells[i];
+    const a = after.cells[i];
+    return b?.state !== a?.state || b?.resource !== a?.resource || b?.rule !== a?.rule;
+  });
+  const firstChanged = changed.indexOf(true);
+  const reached = (lane) => lane.cells.reduce((last, c, i) => c.state !== "not-reached" && c.state !== "absent" ? i : last, 0);
+  const sg = COLUMNS2.findIndex((c) => c.key === "security-group" || c.key === "firewall" || c.key === "nsg" || isOutbound(path) && c.key === "source-security-group");
+  const risky = path.outageRisk ? after.cells.findIndex((c) => (path.outageRisk ?? []).some((r) => c.resource.split(", ").includes(r) || c.rule.includes(r))) : -1;
+  const focus = oneSideAbsent ? sg : firstChanged >= 0 ? firstChanged : risky >= 0 ? risky : Math.max(reached(before), reached(after));
+  return { columns: COLUMNS2, before, after, changed, focus };
+}
+
 // ../engine/src/explain.ts
+var SERVICES = {
+  "20": "FTP data",
+  "21": "FTP",
+  "22": "SSH",
+  "23": "Telnet",
+  "25": "SMTP",
+  "53": "DNS",
+  "80": "HTTP",
+  "110": "POP3",
+  "143": "IMAP",
+  "443": "HTTPS",
+  "445": "SMB",
+  "1433": "SQL Server",
+  "1521": "Oracle",
+  "2049": "NFS",
+  "2379": "etcd",
+  "3306": "MySQL",
+  "3389": "RDP",
+  "5432": "PostgreSQL",
+  "5601": "Kibana",
+  "5672": "AMQP",
+  "6379": "Redis",
+  "6443": "Kubernetes API",
+  "8080": "HTTP alt",
+  "8443": "HTTPS alt",
+  "9200": "Elasticsearch",
+  "11211": "Memcached",
+  "27017": "MongoDB"
+};
+function serviceOf(ports) {
+  return /^\d+$/.test(ports) ? SERVICES[ports] : void 0;
+}
+function portLabel(path) {
+  const svc = serviceOf(path.ports);
+  return `${path.protocol}/${path.ports}${svc ? ` (${svc})` : ""}`;
+}
+function whoText(sources, family, provider) {
+  if (!sources.length) return "nobody";
+  if (sources.length === 1 && sources[0] === "internet") return family === "ipv6" ? "any public IPv6 address" : "any public IPv4 address";
+  const except = family === "ipv6" ? void 0 : exceptOf(sources, provider);
+  return except ? `any public IPv4 address except ${except.join(", ")}` : sources.join(", ");
+}
+function fromText(path) {
+  return isInternet(path) ? "the internet" : path.from;
+}
+function stoppedAt(path, side) {
+  const lanes = lanesOf(path);
+  const i = lanes[side].cells.findIndex((c) => c.state === "deny");
+  return i >= 0 ? `${lanes.columns[i]?.label} hop` : void 0;
+}
+function verdictOf(path) {
+  const v = baseVerdict(path);
+  const doubt = path.change !== "unknown" && path.after.verdict === "allowed" ? path.after.reason : void 0;
+  return doubt ? { ...v, doubt } : v;
+}
+function baseVerdict(path) {
+  const lanes = lanesOf(path);
+  const port = portLabel(path);
+  const firstChanged = lanes.changed.indexOf(true);
+  const causeFrom = (side, i) => {
+    const cell = lanes[side].cells[i];
+    return cell ? { hop: lanes.columns[i]?.label ?? "", resource: cell.resource, rule: cell.rule } : void 0;
+  };
+  const decisive = (side) => {
+    const cells = lanes[side].cells;
+    const deny = cells.findIndex((c) => c.state === "deny");
+    if (deny >= 0) return deny;
+    return lanes.columns.findIndex((c) => c.key === "security-group" || c.key === "firewall" || c.key === "nsg");
+  };
+  const from = fromText(path);
+  if (isOutbound(path)) return outboundVerdict(path, port, (i) => causeFrom("after", i), firstChanged >= 0 ? firstChanged : decisive("after"));
+  if (path.change === "added" && !isInternet(path)) {
+    const cause = causeFrom("after", firstChanged >= 0 ? firstChanged : decisive("after"));
+    return {
+      tone: "warning",
+      title: "Opened inside the VPC",
+      body: `After this plan, the network lets ${path.from} reach ${path.to} on ${port}.`,
+      ...cause ? { cause } : {},
+      action: `Check that ${path.from} should reach ${path.to} on this port.`
+    };
+  }
+  if (path.change === "added") {
+    const i = firstChanged >= 0 ? firstChanged : decisive("after");
+    const cause = causeFrom("after", i);
+    return {
+      tone: "danger",
+      title: path.after.sources.includes("internet") ? "Opened to the internet" : "Opened to some addresses",
+      body: `After this plan, the network lets ${whoText(path.after.sources, path.family, path.provider)} reach ${path.to} on ${port}.`,
+      ...cause ? { cause } : {},
+      action: path.after.sources.includes("internet") ? "If this is not intended, narrow the rule's source to a private range, such as your VPC CIDR." : "Check that these source ranges are the ones you mean to allow."
+    };
+  }
+  if (path.change === "removed") {
+    const i = firstChanged >= 0 ? firstChanged : decisive("before");
+    const cause = causeFrom("after", i);
+    const at2 = stoppedAt(path, "after");
+    const gone = path.after.verdict === "absent" ? `This plan removes ${path.to}, so the path from ${from} on ${port} goes away.` : `After this plan, ${from} can no longer reach ${path.to} on ${port}${at2 ? `: it is blocked at the ${at2}` : ""}.`;
+    if (!isInternet(path)) {
+      return { tone: "warning", title: "Cut inside the VPC", body: gone, ...cause ? { cause } : {}, action: `If ${path.from} still needs ${path.to}, the application can fail after this apply. Check that the cut is intended.` };
+    }
+    return { tone: "success", title: "Closed", body: gone, ...cause ? { cause } : {} };
+  }
+  if (path.change === "changed") {
+    const cause = firstChanged >= 0 ? causeFrom("after", firstChanged) : void 0;
+    return {
+      tone: "warning",
+      title: "Reachable from different sources",
+      body: `${path.to} stays reachable on ${port}. Before: ${whoText(path.before.sources, path.family, path.provider)}. After: ${whoText(path.after.sources, path.family, path.provider)}.`,
+      ...cause ? { cause } : {},
+      action: "Check that the new source ranges are the ones you mean to allow."
+    };
+  }
+  if (path.change === "unknown") {
+    const reason = path.after.reason || path.before.reason;
+    return {
+      tone: "warning",
+      title: "Could not decide",
+      body: `vpcdiff could not decide whether ${from} can reach ${path.to} on ${port}${reason ? `: ${reason}` : "."}`,
+      action: "Check this path by hand. vpcdiff reports unknown instead of guessing."
+    };
+  }
+  if (path.outageRisk?.length) {
+    const res = path.outageRisk.join(", ");
+    return {
+      tone: "warning",
+      title: "Outage risk during the apply",
+      body: `${path.to} stays reachable on ${port}, but the plan replaces ${res} by deleting it before creating the new one. Traffic can drop until the new one exists.`,
+      action: `Add create_before_destroy to ${res}, so the new one exists before the old one is deleted.${path.outageRisk.some((r) => /^(module\.[^.]+\.)*aws_security_group\./.test(r)) ? " If the group has a fixed name, use name_prefix instead, because AWS does not allow two groups with the same name in a VPC." : ""}`,
+      snippet: "lifecycle {\n  create_before_destroy = true\n}"
+    };
+  }
+  if (path.before.verdict === "absent" && path.after.verdict === "blocked") {
+    const at2 = stoppedAt(path, "after");
+    const cause = causeFrom("after", decisive("after"));
+    return { tone: "neutral", title: "New, and not reachable", body: `This plan creates ${path.to}, and ${from} cannot reach it on ${port}${at2 ? `: it is blocked at the ${at2}` : ""}.`, ...cause ? { cause } : {} };
+  }
+  if (path.after.verdict === "allowed") {
+    return { tone: "neutral", title: "No change", body: `${path.to} is reachable on ${port} from ${whoText(path.after.sources, path.family, path.provider)}, before and after this plan.` };
+  }
+  const at = stoppedAt(path, "after");
+  return { tone: "neutral", title: "Stays blocked", body: `${from === "the internet" ? "The internet" : from} cannot reach ${path.to} on ${port}, before or after this plan${at ? `: it is blocked at the ${at}` : ""}.` };
+}
+function outboundVerdict(path, port, cause, at) {
+  const c = cause(at);
+  const withCause = c ? { cause: c } : {};
+  const dest = (sources) => whoText(sources);
+  switch (path.change) {
+    case "added":
+      return {
+        tone: "warning",
+        title: "Opened to the internet (outbound)",
+        body: `After this plan, ${path.from} can open connections to ${dest(path.after.sources)} on ${port}.`,
+        ...withCause,
+        action: `Outbound access is how stolen data and secrets leave a network. If ${path.from} does not need it, remove the egress rule or narrow its destination to the services it calls.`
+      };
+    case "removed":
+      return {
+        tone: "warning",
+        title: "Cut from the internet (outbound)",
+        body: path.after.verdict === "absent" ? `This plan removes ${path.from}, so its way out on ${port} goes away.` : `After this plan, ${path.from} can no longer open connections to the internet on ${port}.`,
+        ...withCause,
+        action: `If ${path.from} calls an outside service on this port (a package registry, an API, an update server), it can fail after this apply. Check that the cut is intended.`
+      };
+    case "changed":
+      return { tone: "warning", title: "Reaches different addresses (outbound)", body: `${path.from} can still open connections on ${port}. Before: ${dest(path.before.sources)}. After: ${dest(path.after.sources)}.`, ...withCause, action: "Check that the new destinations are the ones you mean to allow." };
+    case "unknown": {
+      const reason = path.after.reason || path.before.reason;
+      return { tone: "warning", title: "Could not decide", body: `vpcdiff could not decide whether ${path.from} can reach the internet on ${port}${reason ? `: ${reason}` : "."}`, action: "Check this path by hand. vpcdiff reports unknown instead of guessing." };
+    }
+    default:
+      return path.after.verdict === "allowed" ? { tone: "neutral", title: "No change", body: `${path.from} can open connections to ${dest(path.after.sources)} on ${port}, before and after this plan.` } : { tone: "neutral", title: "Stays blocked", body: `${path.from} cannot reach the internet on ${port}, before or after this plan.` };
+  }
+}
 function mdCode(value) {
   const text = value.replace(/[\r\n]+/g, " ");
   const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
@@ -3720,23 +4616,126 @@ function mdText(value) {
 function htmlText(value) {
   return value.replace(/[\r\n]+/g, " ").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replace(/@/g, "@\u200B").replace(/\b(https?|ftp):\/\//gi, "$1:\u200B//").replace(/\bwww\./gi, "www\u200B.");
 }
+var KEY_EXCHANGE_TEXT = {
+  "hybrid-pq": "hybrid post-quantum key exchange",
+  classical: "classical key exchange only",
+  none: "not encrypted (HTTP)",
+  "not-terminated": "TLS not terminated at the load balancer",
+  unknown: "key exchange unknown"
+};
+function transportChanged(path) {
+  const b = path.transport?.before;
+  const a = path.transport?.after;
+  if (!b && !a) return false;
+  return b?.keyExchange !== a?.keyExchange || b?.policy !== a?.policy;
+}
+var sideText = (t) => `${KEY_EXCHANGE_TEXT[t.keyExchange]}${t.policy ? ` (${t.policy})` : ""}`;
+function transportLine(path) {
+  const b = path.transport?.before;
+  const a = path.transport?.after;
+  if (!a) return b ? `TLS before the plan: ${sideText(b)}` : void 0;
+  if (!b || !transportChanged(path)) return `TLS: ${sideText(a)}`;
+  return `TLS ${transportWeakened(path) ? "weakened" : "changed"}: ${sideText(b)} before, ${sideText(a)} after`;
+}
+function driftKind(path) {
+  const d = path.drift;
+  if (!d) return void 0;
+  if (path.before.verdict === "allowed" && d.verdict !== "allowed") return "opened";
+  if (d.verdict === "allowed" && path.before.verdict !== "allowed") return "closed";
+  return "changed";
+}
+function driftReverted(path) {
+  return driftKind(path) === "opened" && path.after.verdict !== "allowed";
+}
+function driftLine(path) {
+  const kind = driftKind(path);
+  if (!kind) return void 0;
+  if (kind === "opened") {
+    return driftReverted(path) ? "This path was opened outside Terraform (it is not in the saved state), and this plan closes it. Something may depend on it, for example an emergency fix made in the console. Check before you apply, or add it to the configuration." : "This path was opened outside Terraform (it is not in the saved state), and this plan keeps it.";
+  }
+  if (kind === "closed") return path.after.verdict === "allowed" ? "This path was closed outside Terraform, and this plan opens it again." : "This path was closed outside Terraform.";
+  const d = path.drift;
+  return `A change outside Terraform changed this path: the saved state gives ${d.verdict}${d.verdict === "allowed" ? ` ${path.direction === "outbound" ? "to" : "from"} ${d.sources.join(", ")}` : ""}.`;
+}
+
+// ../cli/src/waivers.ts
+var WaiverError = class extends Error {
+};
+var KEYS = /* @__PURE__ */ new Set(["path", "reason", "owner", "expires"]);
+var MAX_WAIVERS = 1e3;
+var MAX_TEXT = 500;
+function parseWaivers(text, today) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new WaiverError("the waivers file is not valid JSON");
+  }
+  const list = data?.waivers;
+  if (!Array.isArray(list)) throw new WaiverError('expected an object with a "waivers" array');
+  if (list.length > MAX_WAIVERS) throw new WaiverError(`more than ${MAX_WAIVERS} waivers`);
+  const out = { active: [], expired: [] };
+  for (const [i, raw] of list.entries()) {
+    const at = `waivers[${i}]`;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new WaiverError(`${at} is not an object`);
+    for (const key of Object.keys(raw)) if (!KEYS.has(key)) throw new WaiverError(`${at} has an unknown key "${key}"`);
+    const w = raw;
+    for (const key of KEYS) {
+      const v = w[key];
+      if (typeof v !== "string" || !v.trim()) throw new WaiverError(`${at}.${key} must be a non-empty string`);
+      if (v.length > MAX_TEXT) throw new WaiverError(`${at}.${key} is longer than ${MAX_TEXT} characters`);
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(v)) throw new WaiverError(`${at}.${key} has a control character`);
+    }
+    const waiver = { path: w.path, reason: w.reason, owner: w.owner, expires: w.expires };
+    if (!validDate(waiver.expires)) throw new WaiverError(`${at}.expires must be a date as YYYY-MM-DD`);
+    if (waiver.path.replaceAll("*", "") === "") throw new WaiverError(`${at}.path must name a path, not only *`);
+    (waiver.expires < today ? out.expired : out.active).push(waiver);
+  }
+  return out;
+}
+function validDate(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = /* @__PURE__ */ new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+function matches(pattern, id) {
+  const parts = pattern.split("*");
+  const head = parts[0] ?? "";
+  const tail = parts.at(-1) ?? "";
+  if (parts.length === 1) return pattern === id;
+  if (!id.startsWith(head) || !id.endsWith(tail) || id.length < head.length + tail.length) return false;
+  let at = head.length;
+  const end = id.length - tail.length;
+  for (const part of parts.slice(1, -1)) {
+    const i = id.indexOf(part, at);
+    if (i < 0 || i + part.length > end) return false;
+    at = i + part.length;
+  }
+  return true;
+}
+function waiverFor(waivers, path) {
+  return waivers?.active.find((w) => matches(w.path, path.id));
+}
 
 // ../cli/src/render.ts
 var ORDER = ["added", "removed", "changed", "unknown", "unchanged"];
 var ICON = { added: "\u{1F534}", removed: "\u{1F7E2}", changed: "\u{1F7E0}", unknown: "\u26AA", unchanged: "\xB7" };
+var waivedLine = (w) => `waived until ${w.expires} by ${w.owner}: ${w.reason}`;
 function visiblePaths(result, opts) {
-  return result.paths.filter((p) => opts.all || p.change !== "unchanged" || p.outageRisk).toSorted((a, b) => ORDER.indexOf(a.change) - ORDER.indexOf(b.change) || a.id.localeCompare(b.id));
+  return result.paths.filter((p) => opts.all || p.change !== "unchanged" || p.outageRisk || transportChanged(p) || p.drift).toSorted((a, b) => ORDER.indexOf(a.change) - ORDER.indexOf(b.change) || a.id.localeCompare(b.id));
 }
 function summaryLine(result) {
   const s = result.summary;
   const risk = result.paths.filter((p) => p.outageRisk).length;
-  return `${s.added} added, ${s.removed} removed, ${s.changed} changed, ${s.unknown} unknown, ${s.unchanged} unchanged${risk ? `; ${risk} with outage risk` : ""}`;
+  const weak = result.paths.filter((p) => transportWeakened(p)).length;
+  const reverted = result.paths.filter((p) => driftReverted(p)).length;
+  return `${s.added} added, ${s.removed} removed, ${s.changed} changed, ${s.unknown} unknown, ${s.unchanged} unchanged${risk ? `; ${risk} with outage risk` : ""}${weak ? `; ${weak} with weakened TLS` : ""}${reverted ? `; ${reverted} opened outside Terraform and closed by this plan` : ""}`;
 }
 var riskLine = (p) => `outage risk: the plan replaces ${(p.outageRisk ?? []).join(", ")} by deleting before creating; traffic on this path can drop during apply (consider create_before_destroy)`;
-function outcomeLine(o, provider) {
+function outcomeLine(o, provider, direction) {
   switch (o.verdict) {
     case "allowed":
-      return `allowed from ${sourcesText(o.sources, void 0, provider)}${o.reason ? ` (also undecided: ${o.reason})` : ""}`;
+      return `allowed ${direction === "outbound" ? "to" : "from"} ${sourcesText(o.sources, void 0, provider)}${o.reason ? ` (also undecided: ${o.reason})` : ""}`;
     case "absent":
       return "resource does not exist";
     default: {
@@ -3753,9 +4752,21 @@ function renderMarkdown(result, opts) {
   if (!paths.length) lines.push("No reachability changes.", "");
   else {
     lines.push("| | Path | Port | Before | After |", "|---|---|---|---|---|");
-    for (const p of paths) lines.push(`| ${ICON[p.change]} ${p.change}${p.outageRisk ? " \u26A0\uFE0F" : ""} | ${p.from === "internet" ? p.family === "ipv6" ? "internet (IPv6)" : "internet" : code(p.from)} \u2192 ${code(p.to)} | ${p.protocol}/${p.ports} | ${md(outcomeLine(p.before, p.provider))} | ${md(outcomeLine(p.after, p.provider))} |`);
+    for (const p of paths) lines.push(`| ${ICON[p.change]} ${p.change}${p.outageRisk || driftReverted(p) ? " \u26A0\uFE0F" : ""}${waiverFor(opts.waivers, p) ? " (waived)" : ""} | ${p.from === "internet" ? p.family === "ipv6" ? "internet (IPv6)" : "internet" : code(p.from)} \u2192 ${code(p.to)} | ${p.protocol}/${p.ports} | ${md(outcomeLine(p.before, p.provider, p.direction))} | ${md(outcomeLine(p.after, p.provider, p.direction))} |`);
     lines.push("");
+    for (const p of paths) {
+      const w = waiverFor(opts.waivers, p);
+      if (w) lines.push(`> Waived: ${p.from === "internet" ? "" : `${code(p.from)} \u2192 `}${code(p.to)} ${p.protocol}/${p.ports}: ${md(waivedLine(w))}`, "");
+    }
     for (const p of paths.filter((x) => x.outageRisk)) lines.push(`> \u26A0\uFE0F ${p.from === "internet" ? "" : `${code(p.from)} \u2192 `}${code(p.to)} ${p.protocol}/${p.ports}: ${md(riskLine(p))}`, "");
+    for (const p of paths) {
+      const drift = driftLine(p);
+      if (drift) lines.push(`> ${driftReverted(p) ? "\u26A0\uFE0F " : ""}${p.from === "internet" ? "" : `${code(p.from)} \u2192 `}${code(p.to)} ${p.protocol}/${p.ports}: ${md(drift)}`, "");
+    }
+    for (const p of paths) {
+      const tls = transportLine(p);
+      if (tls) lines.push(`> ${transportWeakened(p) ? "\u26A0\uFE0F " : "\u{1F512} "}${code(p.to)} ${p.protocol}/${p.ports}: ${md(tls)}`, "");
+    }
     for (const p of paths) {
       const explain = p.after.verdict === "absent" ? p.before : p.after;
       if (!explain.hops.length) continue;
@@ -3772,17 +4783,189 @@ function renderMarkdown(result, opts) {
   return `${lines.join("\n")}
 `;
 }
-function shouldFail(result, failOn) {
-  const count = (f) => result.paths.filter(f).length;
+function failingPaths(result, failOn, waivers) {
   const internet = (p) => p.from === "internet";
-  if (failOn === "never") return false;
+  if (failOn === "never") return [];
   const widened = (p) => internet(p) && p.change === "changed" && p.before.verdict === "allowed" && p.after.verdict === "allowed" && (sourcesWiden(p.before.sources, p.after.sources, p.family) || p.after.reason !== "" && p.after.reason !== p.before.reason);
   const openThenUnknown = (p) => internet(p) && p.change === "unknown" && p.before.verdict === "allowed" && p.after.verdict === "unknown";
-  const added = count((p) => internet(p) && p.change === "added" || widened(p) || openThenUnknown(p));
-  if (failOn === "added") return added > 0;
-  const changed = count((p) => p.change === "changed" && !widened(p) || !internet(p) && (p.change === "added" || p.change === "removed"));
-  if (failOn === "changed") return added + changed > 0;
-  return added + changed + result.summary.unknown > 0;
+  const added = (p) => internet(p) && p.change === "added" || widened(p) || openThenUnknown(p);
+  const changed = (p) => p.change === "changed" && !widened(p) || !internet(p) && (p.change === "added" || p.change === "removed");
+  const fails = (p) => added(p) || failOn !== "added" && changed(p) || failOn === "unknown" && p.change === "unknown";
+  return result.paths.filter((p) => fails(p) && !waiverFor(waivers, p));
+}
+function exitCode(result, failOn, waivers) {
+  const failing = failingPaths(result, failOn, waivers);
+  if (!failing.length) return 0;
+  return failing.every((p) => p.change === "unknown") ? 3 : 1;
+}
+
+// ../cli/src/sarif.ts
+var HELP = "https://github.com/isthatpratik/vpcdiff#readme";
+var RULES = [
+  { id: "VPCD001", name: "InternetExposureAdded", short: "The plan opens a path from the internet", full: "After this plan, traffic from the internet can reach a resource on this port. Before the plan it could not.", level: "error", severity: "8.0", tags: ["security", "network"] },
+  { id: "VPCD002", name: "InternetExposureWidened", short: "The plan widens a path from the internet", full: "The path from the internet was open before and after the plan, but after it more addresses can use it, or new sources cannot be decided.", level: "error", severity: "7.0", tags: ["security", "network"] },
+  { id: "VPCD003", name: "PathUndecided", short: "vpcdiff cannot decide this path", full: "A value the path depends on is known only at apply time, or a resource is not modeled. Review the path by hand.", level: "warning", severity: "5.0", tags: ["security", "network"] },
+  { id: "VPCD004", name: "PathChanged", short: "The plan changes a network path", full: "The plan opens or cuts a path inside the network, or changes which sources reach it. Often intended; check that it is.", level: "warning", severity: "3.0", tags: ["security", "network"] },
+  { id: "VPCD005", name: "InternetExposureRemoved", short: "The plan closes a path from the internet", full: "After this plan, traffic from the internet no longer reaches this resource on this port. Check that no client still needs it.", level: "note", tags: ["network"] },
+  { id: "VPCD006", name: "OutageRisk", short: "Traffic on this path can drop during apply", full: "The plan replaces a resource on an open path by deleting it before it creates the new one. Consider create_before_destroy.", level: "warning", tags: ["reliability", "network"] },
+  { id: "VPCD007", name: "TransportClassical", short: "A changed public listener has no post-quantum key exchange", full: "The load balancer listener on this internet path uses classical key exchange only, or no TLS at all. Consider a security policy with PQ in its name, for example ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09.", level: "note", tags: ["security", "cryptography", "post-quantum"] },
+  { id: "VPCD008", name: "TransportWeakened", short: "The plan removes post-quantum key exchange from a public listener", full: "Before the plan, the load balancer listener on this internet path used a security policy with hybrid post-quantum key exchange. After it, it does not. Traffic recorded now can be decrypted later by a quantum computer. Use a policy with PQ in its name.", level: "warning", severity: "5.0", tags: ["security", "cryptography", "post-quantum"] },
+  { id: "VPCD010", name: "DriftReverted", short: "The plan closes a path that was opened outside Terraform", full: "Before the plan, AWS has this path open, but the state Terraform saved does not: someone opened it outside Terraform, for example an emergency fix in the console. Applying the plan closes it, and whatever depends on it can break. Check with the owner, then add the rule to the configuration or accept the change.", level: "warning", severity: "5.0", tags: ["reliability", "network", "drift"] },
+  { id: "VPCD009", name: "OutboundOpened", short: "The plan opens or changes a way out to the internet", full: "After this plan, a resource can open connections to the internet on this port, or to different addresses than before. Outbound access is how stolen data and secrets leave a network. Narrow the egress rule to the services the resource calls.", level: "warning", severity: "5.0", tags: ["security", "network", "egress"] }
+];
+var RULE_INDEX = new Map(RULES.map((r, i) => [r.id, i]));
+function ruleFor(path, failsAdded) {
+  const internet = path.from === "internet";
+  if (path.change === "unknown") return "VPCD003";
+  if (path.direction === "outbound" && (path.change === "added" || path.change === "changed")) return "VPCD009";
+  if (internet && path.change === "added") return "VPCD001";
+  if (internet && path.change === "changed" && failsAdded.has(path.id)) return "VPCD002";
+  if (internet && path.change === "removed") return "VPCD005";
+  if (path.change !== "unchanged") return "VPCD004";
+  return void 0;
+}
+var uriOf = (path) => path.split("/").map(encodeURIComponent).join("/");
+function renderSarif(result, opts) {
+  const failsAdded = new Set(failingPaths(result, "added").map((p) => p.id));
+  const results = [];
+  const location = (address) => {
+    const at = opts.locate?.(address);
+    return {
+      physicalLocation: { artifactLocation: { uri: uriOf(at?.file ?? opts.planUri) }, region: { startLine: at?.line ?? 1 } },
+      logicalLocations: [{ fullyQualifiedName: address, kind: "resource" }]
+    };
+  };
+  for (const path of visiblePaths(result, { all: false })) {
+    const v = verdictOf(path);
+    const where = `${fromText(path)} \u2192 ${path.to} ${portLabel(path)}`;
+    const primary = v.cause?.resource && opts.locate?.(v.cause.resource) ? v.cause.resource : path.to;
+    const related = primary === path.to ? [] : [{ id: 1, ...location(path.to), message: { text: `target: ${path.to}` } }];
+    const waived = waiverFor(opts.waivers, path);
+    const add = (ruleId, text, at = primary) => results.push({
+      ...waived ? { suppressions: [{ kind: "external", status: "accepted", justification: `${waived.reason} (${waived.owner}, until ${waived.expires})` }] } : {},
+      ruleId,
+      ruleIndex: RULE_INDEX.get(ruleId),
+      level: RULES[RULE_INDEX.get(ruleId) ?? 0]?.level,
+      message: { text },
+      locations: [location(at)],
+      ...at === primary && related.length ? { relatedLocations: related } : {},
+      partialFingerprints: { "vpcdiffPath/v1": `${ruleId}:${path.id}` }
+    });
+    const rule = ruleFor(path, failsAdded);
+    if (rule) {
+      const parts = [`${v.title}: ${where}.`, v.body, `Before: ${outcomeLine(path.before, path.provider, path.direction)}.`, `After: ${outcomeLine(path.after, path.provider, path.direction)}.`];
+      if (v.cause) parts.push(`Deciding rule (${v.cause.hop}): ${v.cause.resource}: ${v.cause.rule}.`);
+      if (v.action) parts.push(v.action);
+      add(rule, parts.join(" "));
+    }
+    if (driftReverted(path)) add("VPCD010", `Opened outside Terraform and closed by this plan: ${where}. ${driftLine(path) ?? ""}`);
+    if (path.outageRisk?.length) add("VPCD006", `Outage risk: ${where}. The plan replaces ${path.outageRisk.join(", ")} by deleting before creating.`);
+    const tls = path.transport?.after;
+    if (tls && path.after.verdict === "allowed") {
+      const listener = tls.listener && opts.locate?.(tls.listener) ? tls.listener : primary;
+      if (transportWeakened(path)) add("VPCD008", `${transportLine(path)}: ${where}. ${tls.reason}.`, listener);
+      else if (tls.keyExchange === "classical" || tls.keyExchange === "none") add("VPCD007", `${transportLine(path)}: ${where}. ${tls.reason}.`, listener);
+    }
+  }
+  const sarif = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "vpcdiff",
+            version: opts.version,
+            informationUri: HELP,
+            rules: RULES.map((r) => ({
+              id: r.id,
+              name: r.name,
+              shortDescription: { text: r.short },
+              fullDescription: { text: r.full },
+              helpUri: HELP,
+              defaultConfiguration: { level: r.level },
+              properties: { tags: r.tags, ...r.severity ? { "security-severity": r.severity } : {} }
+            }))
+          }
+        },
+        results
+      }
+    ]
+  };
+  return `${JSON.stringify(sarif, null, 2)}
+`;
+}
+
+// ../cli/src/source.ts
+import { basename, isAbsolute, join, relative, sep } from "node:path";
+var ADDRESS2 = /^((?:module\.[A-Za-z0-9_-]+(?:\[[^\]]*\])?\.)*)([a-z][a-z0-9_]*)\.([A-Za-z0-9_-]+)(?:\[[^\]]*\])?$/;
+var MAX_FILES_PER_DIR = 500;
+var MAX_FILE_CHARS = 2 * 1024 * 1024;
+var MAX_FILES_TOTAL = 2e3;
+function sourceLocator(plan, where, fs) {
+  const { root } = where;
+  const config = plan?.configuration?.root_module;
+  const dirs = /* @__PURE__ */ new Map();
+  let realRoot;
+  try {
+    realRoot = fs.realPath(root);
+  } catch {
+    realRoot = void 0;
+  }
+  let budget = MAX_FILES_TOTAL;
+  function indexDir(dir) {
+    const cached = dirs.get(dir);
+    if (cached) return cached;
+    const index = /* @__PURE__ */ new Map();
+    dirs.set(dir, index);
+    let names;
+    try {
+      names = fs.readDir(dir).filter((n) => n.endsWith(".tf")).toSorted().slice(0, MAX_FILES_PER_DIR);
+    } catch {
+      return index;
+    }
+    for (const name of names) {
+      if (budget-- <= 0 || realRoot === void 0) break;
+      let text;
+      try {
+        if (outside(realRoot, fs.realPath(join(dir, name)))) continue;
+        text = fs.readFile(join(dir, name));
+      } catch {
+        continue;
+      }
+      if (text.length > MAX_FILE_CHARS) continue;
+      const file = relative(root, join(dir, name)).split(sep).join("/");
+      const lines = text.split("\n");
+      for (const [i, line] of lines.entries()) {
+        const m = /^\s*resource\s+"([^"]+)"\s+"([^"]+)"/.exec(line);
+        if (m && !index.has(`${m[1]}.${m[2]}`)) index.set(`${m[1]}.${m[2]}`, { file, line: i + 1 });
+      }
+    }
+    return index;
+  }
+  return (address) => {
+    const m = ADDRESS2.exec(address);
+    if (!m) return void 0;
+    let dir = where.dir;
+    if (outside(root, dir)) return void 0;
+    let calls = config?.module_calls;
+    for (const [, name = ""] of (m[1] ?? "").matchAll(/module\.([A-Za-z0-9_-]+)(?:\[[^\]]*\])?\./g)) {
+      const call = calls && Object.hasOwn(calls, name) ? calls[name] : void 0;
+      const source = call?.source;
+      if (typeof source !== "string" || !(source.startsWith("./") || source.startsWith("../"))) return void 0;
+      dir = join(dir, source);
+      if (outside(root, dir)) return void 0;
+      calls = call?.module?.module_calls;
+    }
+    return indexDir(dir).get(`${m[2]}.${m[3]}`);
+  };
+}
+function outside(root, dir) {
+  const rel = relative(root, dir);
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+function repoPath(root, file) {
+  return outside(root, file) || relative(root, file) === "" ? basename(file) : relative(root, file).split(sep).join("/");
 }
 
 // src/main.ts
@@ -3790,6 +4973,11 @@ var MARKER = "<!-- vpcdiff-action -->";
 var FAIL_ON = ["added", "changed", "unknown", "never"];
 var input = (env, name, fallback = "") => (env.vars[`INPUT_${name.toUpperCase()}`] ?? "").trim() || fallback;
 var escape = (s) => s.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+function setOutput(env, name, value) {
+  const file = env.vars.GITHUB_OUTPUT;
+  if (file) env.appendFile(file, `${name}=${value}
+`);
+}
 function setOutputs(env, result) {
   const file = env.vars.GITHUB_OUTPUT;
   if (!file) return;
@@ -3855,18 +5043,38 @@ async function run2(env) {
     return 2;
   }
   let result;
+  let planJson;
   try {
     const text = env.readFile(planPath);
     if (text.length > MAX_PLAN_CHARS) throw new PlanError(`the plan is larger than ${MAX_PLAN_CHARS / 1024 / 1024} MB`);
-    result = withoutControls(analyze(JSON.parse(text)));
+    planJson = JSON.parse(text);
+    result = withoutControls(analyze(planJson, { egress: input(env, "egress", "false") === "true" }));
   } catch (e) {
     const why = e instanceof SyntaxError ? "the file is not valid JSON" : e instanceof PlanError ? e.message : e.message;
     env.log(`::error::${escape(`vpcdiff: ${planPath}: ${why}`)}`);
     return 2;
   }
-  const markdown = renderMarkdown(result, { all: input(env, "all", "false") === "true" });
+  let waivers;
+  const waiversPath = input(env, "waivers");
+  if (waiversPath) {
+    try {
+      waivers = parseWaivers(env.readFile(waiversPath), (/* @__PURE__ */ new Date()).toISOString().slice(0, 10));
+    } catch (e) {
+      env.log(`::error::${escape(`vpcdiff: ${waiversPath}: ${e.message}`)}`);
+      return 2;
+    }
+    for (const w of waivers.expired) env.log(`::warning::${escape(`vpcdiff: the waiver for ${w.path} (${w.owner}) expired on ${w.expires}; it no longer applies.`)}`);
+  }
+  const markdown = renderMarkdown(result, { all: input(env, "all", "false") === "true", waivers });
   if (env.vars.GITHUB_STEP_SUMMARY) env.appendFile(env.vars.GITHUB_STEP_SUMMARY, markdown);
   setOutputs(env, result);
+  const sarifPath = input(env, "sarif");
+  if (sarifPath) {
+    const root = env.cwd;
+    const locate = sourceLocator(planJson, { root, dir: resolve(root, input(env, "source-dir", ".")) }, env);
+    env.writeFile(resolve(root, sarifPath), renderSarif(result, { version: ENGINE_VERSION, planUri: repoPath(root, resolve(root, planPath)), locate, waivers }));
+    env.log(`vpcdiff: wrote SARIF to ${sarifPath}.`);
+  }
   if (input(env, "comment", "true") === "true") {
     try {
       await comment(env, markdown);
@@ -3876,8 +5084,14 @@ async function run2(env) {
   }
   const s = result.summary;
   env.log(`vpcdiff: ${s.added} added, ${s.removed} removed, ${s.changed} changed, ${s.unknown} unknown, ${s.unchanged} unchanged`);
-  if (shouldFail(result, failOn)) {
+  const code2 = exitCode(result, failOn, waivers);
+  setOutput(env, "result", code2 === 1 ? "fail" : code2 === 3 ? "undecided" : "pass");
+  if (code2 === 1) {
     env.log(`::error::${escape(`vpcdiff: the plan has reachability changes at or above fail-on=${failOn}. See the job summary.`)}`);
+    return 1;
+  }
+  if (code2 === 3) {
+    env.log(`::error::${escape(`vpcdiff: the plan has paths at or above fail-on=${failOn} that vpcdiff cannot decide. Review them by hand; see the job summary.`)}`);
     return 1;
   }
   return 0;
@@ -3888,6 +5102,10 @@ process.exitCode = await run2({
   vars: process.env,
   readFile: (p) => readFileSync(p, "utf8"),
   appendFile: (p, t) => appendFileSync(p, t),
+  writeFile: (p, t) => writeFileSync(p, t),
+  readDir: (d) => readdirSync(d),
+  realPath: (p) => realpathSync(p),
+  cwd: process.cwd(),
   fetch: globalThis.fetch,
   log: (line) => process.stdout.write(`${line}
 `)

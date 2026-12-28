@@ -20,7 +20,7 @@ jobs:
           terraform -chdir=infra init -input=false
           terraform -chdir=infra plan -input=false -out=tfplan
           terraform -chdir=infra show -json tfplan > "$RUNNER_TEMP/plan.json"
-      - uses: isthatpratik/vpcdiff@v0.3.2
+      - uses: isthatpratik/vpcdiff@v0.5.1
         with:
           plan: ${{ runner.temp }}/plan.json
           # fail-on: added     # added | changed | unknown | never
@@ -33,6 +33,10 @@ jobs:
 | `fail-on` | `added` | Fail when the plan has paths of this kind or worse: `added` (a new path from the internet, one that gets wider such as a rule that goes from one host to `0.0.0.0/0`, or one that was open and can no longer be decided), `changed`, `unknown`, `never`. |
 | `comment` | `true` | On pull requests, create or update one comment. |
 | `all` | `false` | Also list unchanged paths. |
+| `egress` | `false` | Also check paths from instances and ECS services to the internet (outbound). They fail the check only with `fail-on: changed` or stricter. |
+| `waivers` | (empty) | Waivers file (JSON): accepted paths with reason, owner, expiry. See the main README. Put it under CODEOWNERS. |
+| `sarif` | (empty) | Also write SARIF to this path, for `github/codeql-action/upload-sarif`. The upload job needs `security-events: write`. |
+| `source-dir` | `.` | Where Terraform ran. SARIF results point at the `resource` blocks in its `.tf` files and in local modules. |
 | `github-token` | `${{ github.token }}` | Token for the comment. Needs `pull-requests: write`. |
 
 Outputs: `added`, `removed`, `changed`, `unknown`, `unchanged` (counts).

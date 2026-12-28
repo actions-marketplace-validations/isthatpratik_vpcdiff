@@ -1,8 +1,9 @@
 // Plain-language explanations for the viewer: the verdict for a path in one sentence,
 // the rule that caused it, what to do next, short definitions for tooltips, and a
 // Markdown summary to paste into a pull request. Pure functions of the engine result.
-import type { Path, Result } from "./types.js";
-import { isInternet, lanesOf, type CellState, type ColumnKey } from "./lanes.js";
+import type { Path, Result, Transport } from "./types.js";
+import { transportWeakened } from "./transport.js";
+import { isInternet, isOutbound, lanesOf, type CellState, type ColumnKey } from "./lanes.js";
 import { exceptOf } from "./sources.js";
 export { sourcesText, sourcesWiden, withoutControls } from "./sources.js";
 
@@ -67,7 +68,9 @@ export function fromText(path: Pick<Path, "from">): string {
 }
 
 /** A hop's definition for this path's kind: the source column differs inside the VPC. */
-export function hopHelp(path: Pick<Path, "from" | "provider">, key: ColumnKey): string {
+export function hopHelp(path: Pick<Path, "from" | "provider"> & Partial<Pick<Path, "direction">>, key: ColumnKey): string {
+  if (isOutbound(path) && key === "target") return "Public addresses on the internet that the source can open connections to.";
+  if (isOutbound(path) && key === "route") return HOP_HELP["source-route"];
   if (path.provider === "gcp" && GCP_HELP[key]) return GCP_HELP[key];
   if (path.provider === "azure" && AZURE_HELP[key]) return AZURE_HELP[key];
   return key === "source" && !isInternet(path) ? "Where the traffic starts: a resource in the VPC, from its private address." : HOP_HELP[key];
@@ -102,6 +105,7 @@ export const HOP_HELP: Record<ColumnKey, string> = {
   "target-nacl-outbound": "The target subnet's firewall for the reply, outgoing, on an ephemeral port (1024 to 65535).",
   "source-nacl-inbound": "The source subnet's firewall for the reply, incoming, on an ephemeral port (1024 to 65535).",
   "target-route": "Can the reply find its way back? The target's route table must use the local route to the source's subnet.",
+  "nat-gateway": "A NAT gateway lets private resources open connections to the internet. It must be public, have an Elastic IP, and route to the internet gateway; its subnet's firewall must allow the traffic both ways.",
   nsg: "Azure network security groups: the subnet's, then the network interface's. The lowest priority number that matches decides; both must allow.",
   firewall: "Google Cloud VPC firewall rules of the network. The lowest priority number that matches decides; a deny wins a tie; no match is denied.",
 };
@@ -155,7 +159,8 @@ const CHANGE_RANK: Record<Path["change"], number> = { added: 0, unknown: 1, chan
  * addresses, and admin or database ports before others.
  */
 export function severityOf(path: Path): number {
-  const rank = path.change === "unchanged" && path.outageRisk?.length ? 3 : CHANGE_RANK[path.change];
+  // Closing a path that someone opened outside Terraform can break what depends on it.
+  const rank = driftReverted(path) ? 3 : path.change === "unchanged" && path.outageRisk?.length ? 3 : CHANGE_RANK[path.change];
   const sources = path.after.verdict === "allowed" ? path.after.sources : path.before.sources;
   const wide = sources.includes("internet") ? 0 : 1;
   // Inside the VPC, a path the plan cuts can break the application, so it ranks with the opened ones.
@@ -195,6 +200,7 @@ function baseVerdict(path: Path): Verdict {
   };
 
   const from = fromText(path);
+  if (isOutbound(path)) return outboundVerdict(path, port, (i) => causeFrom("after", i), firstChanged >= 0 ? firstChanged : decisive("after"));
   if (path.change === "added" && !isInternet(path)) {
     const cause = causeFrom("after", firstChanged >= 0 ? firstChanged : decisive("after"));
     return {
@@ -272,8 +278,44 @@ function baseVerdict(path: Path): Verdict {
   return { tone: "neutral", title: "Stays blocked", body: `${from === "the internet" ? "The internet" : from} cannot reach ${path.to} on ${port}, before or after this plan${at ? `: it is blocked at the ${at}` : ""}.` };
 }
 
+/** Wording for a path to the internet (docs/semantics/egress.md): the source reaches out. */
+function outboundVerdict(path: Path, port: string, cause: (i: number) => Verdict["cause"], at: number): Verdict {
+  const c = cause(at);
+  const withCause = c ? { cause: c } : {};
+  const dest = (sources: string[]) => whoText(sources);
+  switch (path.change) {
+    case "added":
+      return {
+        tone: "warning",
+        title: "Opened to the internet (outbound)",
+        body: `After this plan, ${path.from} can open connections to ${dest(path.after.sources)} on ${port}.`,
+        ...withCause,
+        action: `Outbound access is how stolen data and secrets leave a network. If ${path.from} does not need it, remove the egress rule or narrow its destination to the services it calls.`,
+      };
+    case "removed":
+      return {
+        tone: "warning",
+        title: "Cut from the internet (outbound)",
+        body: path.after.verdict === "absent" ? `This plan removes ${path.from}, so its way out on ${port} goes away.` : `After this plan, ${path.from} can no longer open connections to the internet on ${port}.`,
+        ...withCause,
+        action: `If ${path.from} calls an outside service on this port (a package registry, an API, an update server), it can fail after this apply. Check that the cut is intended.`,
+      };
+    case "changed":
+      return { tone: "warning", title: "Reaches different addresses (outbound)", body: `${path.from} can still open connections on ${port}. Before: ${dest(path.before.sources)}. After: ${dest(path.after.sources)}.`, ...withCause, action: "Check that the new destinations are the ones you mean to allow." };
+    case "unknown": {
+      const reason = path.after.reason || path.before.reason;
+      return { tone: "warning", title: "Could not decide", body: `vpcdiff could not decide whether ${path.from} can reach the internet on ${port}${reason ? `: ${reason}` : "."}`, action: "Check this path by hand. vpcdiff reports unknown instead of guessing." };
+    }
+    default:
+      return path.after.verdict === "allowed"
+        ? { tone: "neutral", title: "No change", body: `${path.from} can open connections to ${dest(path.after.sources)} on ${port}, before and after this plan.` }
+        : { tone: "neutral", title: "Stays blocked", body: `${path.from} cannot reach the internet on ${port}, before or after this plan.` };
+  }
+}
+
 const CHANGE_WORD: Record<Path["change"], string> = { added: "New exposure", removed: "Closed", changed: "Sources changed", unknown: "Unknown", unchanged: "No change" };
 const INTERNAL_WORD: Partial<Record<Path["change"], string>> = { added: "Opened inside the VPC", removed: "Cut inside the VPC" };
+const OUTBOUND_WORD: Partial<Record<Path["change"], string>> = { added: "Outbound opened", removed: "Outbound cut", changed: "Outbound changed" };
 
 /**
  * Inline code that a value cannot close early: the fence is one backtick longer than any
@@ -358,8 +400,13 @@ export function planVerdict(result: Result): PlanVerdict {
   const risky = result.paths.filter((p) => p.outageRisk?.length).length;
   const count = (f: (p: Path) => boolean) => result.paths.filter(f).length;
   const opened = count((p) => p.change === "added" && isInternet(p));
-  const openedInside = count((p) => p.change === "added" && !isInternet(p));
-  const cutInside = count((p) => p.change === "removed" && !isInternet(p));
+  const openedInside = count((p) => p.change === "added" && !isInternet(p) && !isOutbound(p));
+  const cutInside = count((p) => p.change === "removed" && !isInternet(p) && !isOutbound(p));
+  const outOpened = count((p) => (p.change === "added" || p.change === "changed") && isOutbound(p));
+  const outCut = count((p) => p.change === "removed" && isOutbound(p));
+  const changedIn = count((p) => p.change === "changed" && !isOutbound(p));
+  const weakTls = count((p) => transportWeakened(p));
+  const reverted = count((p) => driftReverted(p));
   if (opened) {
     const wide = count((p) => p.change === "added" && p.after.sources.includes("internet"));
     const families = new Set(result.paths.filter((p) => p.change === "added" && p.after.sources.includes("internet")).map((p) => p.family ?? "ipv4"));
@@ -367,12 +414,16 @@ export function planVerdict(result: Result): PlanVerdict {
     return { tone: "danger", title: "Fix before merge", detail: wide ? `${plural(wide, "path opens", "paths open")} to ${any}` : `${plural(opened, "path opens", "paths open")} to some addresses` };
   }
   if (s.unknown) return { tone: "warning", title: "Check by hand", detail: `vpcdiff could not decide ${plural(s.unknown, "path", "paths")}` };
-  if (risky || s.changed || openedInside || cutInside) {
+  if (risky || s.changed || openedInside || cutInside || weakTls || outOpened || outCut || reverted) {
     const parts = [
+      reverted ? `${plural(reverted, "path opened outside Terraform closes", "paths opened outside Terraform close")}` : "",
       cutInside ? `${plural(cutInside, "path", "paths")} inside the VPC ${cutInside === 1 ? "is" : "are"} cut` : "",
       openedInside ? `${plural(openedInside, "path opens", "paths open")} inside the VPC` : "",
       risky ? plural(risky, "outage risk", "outage risks") : "",
-      s.changed ? plural(s.changed, "path changes sources", "paths change sources") : "",
+      changedIn ? plural(changedIn, "path changes sources", "paths change sources") : "",
+      weakTls ? `${plural(weakTls, "path loses", "paths lose")} post-quantum TLS` : "",
+      outOpened ? `${plural(outOpened, "way out to the internet opens or changes", "ways out to the internet open or change")}` : "",
+      outCut ? `${plural(outCut, "way out to the internet is", "ways out to the internet are")} cut` : "",
     ].filter(Boolean);
     return { tone: "warning", title: "Review before merge", detail: parts.join(" · ") };
   }
@@ -382,7 +433,7 @@ export function planVerdict(result: Result): PlanVerdict {
 /** The headline word for a path: the change, or the outage risk on an unchanged path. */
 function headline(path: Path): string {
   if (path.change === "unchanged" && path.outageRisk?.length) return verdictOf(path).title;
-  return (!isInternet(path) && INTERNAL_WORD[path.change]) || CHANGE_WORD[path.change];
+  return (isOutbound(path) && OUTBOUND_WORD[path.change]) || (!isInternet(path) && INTERNAL_WORD[path.change]) || CHANGE_WORD[path.change];
 }
 
 /** One path as Markdown, to paste into a pull request comment. */
@@ -393,11 +444,15 @@ export function pathMarkdown(path: Path): string {
   if (v.cause && v.cause.rule) lines.push("", `Decided at the ${v.cause.hop} hop: ${mdCode(v.cause.rule)}`);
   if (v.action) lines.push("", mdText(v.action));
   if (v.snippet) lines.push("", "```hcl", v.snippet, "```");
+  const tls = transportLine(path);
+  if (tls) lines.push("", mdText(tls));
+  const drift = driftLine(path);
+  if (drift) lines.push("", `${driftReverted(path) ? "**Changed outside Terraform:** " : ""}${mdText(drift)}`);
   return lines.join("\n");
 }
 
 /** What the engine checks, for the scope line in the viewer and the Markdown. */
-export const SCOPE = "AWS paths from the internet (IPv4 and IPv6) and inside the VPC (IPv4); Google Cloud paths from the internet to VMs and Cloud SQL (IPv4); Azure paths from the internet to VMs (IPv4)";
+export const SCOPE = "AWS paths from the internet (IPv4 and IPv6), inside the VPC (IPv4), and, when turned on, to the internet (IPv4); Google Cloud paths from the internet to VMs and Cloud SQL (IPv4); Azure paths from the internet to VMs (IPv4)";
 
 /**
  * The whole plan as Markdown: the counts, the scope, every path that changes or carries a
@@ -410,7 +465,7 @@ export function planMarkdown(name: string, result: Result, meta?: { version?: st
   const pv = planVerdict(result);
   const out = [`### vpcdiff · ${mdText(name)}`, "", `**${pv.title}:** ${pv.detail}.`, "", `${s.added} opened · ${s.removed} closed · ${s.changed} changed · ${s.unknown} unknown${risky ? ` · ${risky} outage risk` : ""}`, "", `Scope: ${SCOPE}.${result.notes.length ? ` ${result.notes.length} not modeled yet (listed below).` : ""}`];
   const items = result.paths
-    .filter((p) => p.change !== "unchanged" || p.outageRisk?.length)
+    .filter((p) => p.change !== "unchanged" || p.outageRisk?.length || transportChanged(p) || p.drift)
     .toSorted((a, b) => severityOf(a) - severityOf(b) || (a.id < b.id ? -1 : 1))
     .map((p) => {
       const [, ...rest] = pathMarkdown(p).split("\n");
@@ -424,4 +479,63 @@ export function planMarkdown(name: string, result: Result, meta?: { version?: st
     out.push("", `<sub>vpcdiff ${mdText(meta.version ?? "")}${meta.sha256 ? ` · plan sha256 ${meta.sha256.slice(0, 16)}` : ""}</sub>`);
   }
   return out.join("\n");
+}
+
+/* ---- Transport security (docs/semantics/transport.md, ADR 0012) ---- */
+
+export const KEY_EXCHANGE_TEXT: Record<Transport["keyExchange"], string> = {
+  "hybrid-pq": "hybrid post-quantum key exchange",
+  classical: "classical key exchange only",
+  none: "not encrypted (HTTP)",
+  "not-terminated": "TLS not terminated at the load balancer",
+  unknown: "key exchange unknown",
+};
+
+/** True when the plan changes the listener's key exchange or policy on this path. */
+export function transportChanged(path: Pick<Path, "transport">): boolean {
+  const b = path.transport?.before;
+  const a = path.transport?.after;
+  if (!b && !a) return false;
+  return b?.keyExchange !== a?.keyExchange || b?.policy !== a?.policy;
+}
+
+const sideText = (t: Transport) => `${KEY_EXCHANGE_TEXT[t.keyExchange]}${t.policy ? ` (${t.policy})` : ""}`;
+
+/** One line for reports, or undefined when the path has no transport. */
+export function transportLine(path: Pick<Path, "transport">): string | undefined {
+  const b = path.transport?.before;
+  const a = path.transport?.after;
+  if (!a) return b ? `TLS before the plan: ${sideText(b)}` : undefined;
+  if (!b || !transportChanged(path)) return `TLS: ${sideText(a)}`;
+  return `TLS ${transportWeakened(path) ? "weakened" : "changed"}: ${sideText(b)} before, ${sideText(a)} after`;
+}
+
+/* ---- Changes outside Terraform (docs/semantics/drift.md, ADR 0014) ---- */
+
+/** How a change made outside Terraform moved a path: opened, closed, or changed it. */
+export function driftKind(path: Pick<Path, "drift" | "before">): "opened" | "closed" | "changed" | undefined {
+  const d = path.drift;
+  if (!d) return undefined;
+  if (path.before.verdict === "allowed" && d.verdict !== "allowed") return "opened";
+  if (d.verdict === "allowed" && path.before.verdict !== "allowed") return "closed";
+  return "changed";
+}
+
+/** True when the plan closes a path that was opened outside Terraform: something may depend on it. */
+export function driftReverted(path: Pick<Path, "drift" | "before" | "after">): boolean {
+  return driftKind(path) === "opened" && path.after.verdict !== "allowed";
+}
+
+/** One line for reports, or undefined when no change outside Terraform touches the path. */
+export function driftLine(path: Pick<Path, "drift" | "before" | "after" | "direction">): string | undefined {
+  const kind = driftKind(path);
+  if (!kind) return undefined;
+  if (kind === "opened") {
+    return driftReverted(path)
+      ? "This path was opened outside Terraform (it is not in the saved state), and this plan closes it. Something may depend on it, for example an emergency fix made in the console. Check before you apply, or add it to the configuration."
+      : "This path was opened outside Terraform (it is not in the saved state), and this plan keeps it.";
+  }
+  if (kind === "closed") return path.after.verdict === "allowed" ? "This path was closed outside Terraform, and this plan opens it again." : "This path was closed outside Terraform.";
+  const d = path.drift as NonNullable<Path["drift"]>;
+  return `A change outside Terraform changed this path: the saved state gives ${d.verdict}${d.verdict === "allowed" ? ` ${path.direction === "outbound" ? "to" : "from"} ${d.sources.join(", ")}` : ""}.`;
 }

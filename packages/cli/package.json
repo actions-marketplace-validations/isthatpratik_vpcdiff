@@ -1,6 +1,6 @@
 {
   "name": "vpcdiff",
-  "version": "0.3.2",
+  "version": "0.5.1",
   "description": "See what a Terraform or OpenTofu plan opens to the internet before you apply, on AWS, Google Cloud, and Azure.",
   "keywords": [
     "terraform",
@@ -41,11 +41,14 @@
   ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "build": "esbuild src/bin.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/vpcdiff.mjs --legal-comments=none",
+    "build": "esbuild src/bin.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/vpcdiff.mjs --legal-comments=none --define:__VPCDIFF_COMMIT__=\\\"${VPCDIFF_COMMIT:-}\\\"",
     "prepublishOnly": "pnpm build"
   },
   "exports": {
-    "./render": "./src/render.ts"
+    "./render": "./src/render.ts",
+    "./sarif": "./src/sarif.ts",
+    "./source": "./src/source.ts",
+    "./waivers": "./src/waivers.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -54,8 +57,8 @@
     }
   },
   "devDependencies": {
-    "@clack/prompts": "^1.8.1",
-    "@types/node": "^24.19.2",
+    "@clack/prompts": "^1.9.0",
+    "@types/node": "^24.19.4",
     "@vpcdiff/engine": "workspace:*",
     "picocolors": "^1.1.1"
   }

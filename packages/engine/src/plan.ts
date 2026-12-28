@@ -19,6 +19,12 @@ export interface Resource {
   configured: Set<string>;
   /** Top-level attributes whose expression also uses variables, locals, module outputs, or data sources. */
   otherRefs: Set<string>;
+  /**
+   * Attributes in `otherRefs` whose only non-resource references are selectors: `count.index`
+   * or a boolean variable (issue #192). Only reference resolution accepts them; every other
+   * reader of `otherRefs` stays conservative.
+   */
+  selectors: Set<string>;
   actions: string[];
 }
 
@@ -51,13 +57,30 @@ export class PlanError extends Error {}
 
 export const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 
-export const stripKeys = (address: string) => address.replace(/\[[^\]]*\]/g, "");
+/**
+ * The address without instance keys (`module.a["x"].aws_subnet.b[0]` to `module.a.aws_subnet.b`).
+ * Same result as removing each `[` up to the next `]`, in linear time: a regular expression
+ * would retry from every `[` of a hostile address (CodeQL js/polynomial-redos).
+ */
+export function stripKeys(address: string): string {
+  let out = "";
+  let i = 0;
+  while (i < address.length) {
+    const open = address.indexOf("[", i);
+    const close = open < 0 ? -1 : address.indexOf("]", open + 1);
+    if (close < 0) return out + address.slice(i);
+    out += address.slice(i, open);
+    i = close + 1;
+  }
+  return out;
+}
 
 interface ConfigInfo {
   refs: Record<string, string[]>;
   fullRefs: Record<string, string[]>;
   configured: Set<string>;
   otherRefs: Set<string>;
+  selectors: Set<string>;
 }
 
 // Resource types of the clouds the engine reads: aws_, google_, azurerm_ (ADR 0011).
@@ -140,7 +163,8 @@ function configRefs(plan: Obj): Map<string, ConfigInfo> {
     const mod = frame.mod;
     for (const r of Array.isArray(mod.resources) ? mod.resources : []) {
       if (!isObj(r) || r.mode !== "managed") continue;
-      const info: ConfigInfo = { refs: {}, fullRefs: {}, configured: new Set(), otherRefs: new Set() };
+      const info: ConfigInfo = { refs: {}, fullRefs: {}, configured: new Set(), otherRefs: new Set(), selectors: new Set() };
+      const plain = new Set<string>();
       for (const [attr, expr] of Object.entries(isObj(r.expressions) ? r.expressions : {})) {
         info.configured.add(attr);
         const found = new Set<string>();
@@ -151,11 +175,16 @@ function configRefs(plan: Obj): Map<string, ConfigInfo> {
           const m = RESOURCE_BASE.exec(ref);
           if (m) found.add(m[1] as string);
           if (RESOURCE_REF.test(ref)) full.add(ref);
-          else info.otherRefs.add(attr);
+          else {
+            info.otherRefs.add(attr);
+            if (selector(frame, ref, plan)) info.selectors.add(attr);
+            else plain.add(attr);
+          }
         }
         if (found.size) info.refs[attr] = [...found].sort(cmp);
         if (full.size) info.fullRefs[attr] = [...full].sort(cmp);
       }
+      for (const attr of plain) info.selectors.delete(attr);
       out.set(prefix + String(r.address), info);
     }
     for (const [name, call] of Object.entries(isObj(mod.module_calls) ? mod.module_calls : {})) {
@@ -165,6 +194,31 @@ function configRefs(plan: Obj): Map<string, ConfigInfo> {
   const root = isObj(plan.configuration) ? plan.configuration.root_module : undefined;
   if (isObj(root)) walkModule({ mod: root, prefix: "" }, "");
   return out;
+}
+
+/**
+ * A reference that can only choose among the resources an expression names, never be the
+ * value of an ID: `count.index` (a number), or a variable whose value is a known boolean
+ * (`element(aws_route_table.public[*].id, var.multiple ? count.index : 0)` in
+ * terraform-aws-modules/vpc). An ID is a string, so neither can be it (issue #192).
+ * The value of a module variable is the call's constant, or the variable's default when
+ * the call does not set it; a root variable's value is in the plan's `variables`.
+ */
+function selector(frame: Frame, ref: string, plan: Obj): boolean {
+  if (ref === "count.index") return true;
+  const name = VARIABLE.exec(ref)?.[1];
+  if (!name || ref !== `var.${name}`) return false;
+  let value: unknown;
+  if (frame.parent) {
+    const input = frame.parent.inputs[name];
+    const decl = isObj(frame.mod.variables) ? frame.mod.variables[name] : undefined;
+    if (isObj(input)) value = "constant_value" in input && !Array.isArray(input.references) ? input.constant_value : undefined;
+    else value = isObj(decl) ? decl.default : undefined;
+  } else {
+    const v = isObj(plan.variables) ? plan.variables[name] : undefined;
+    value = isObj(v) ? v.value : undefined;
+  }
+  return typeof value === "boolean";
 }
 
 function collect(v: unknown, add: (ref: string) => void): void {
@@ -181,7 +235,7 @@ function collect(v: unknown, add: (ref: string) => void): void {
  * `pins` fixes an ambiguous attribute to one instance (key `<resource address>\u0000<attribute>`
  * to an instance address). The engine tries each candidate this way.
  */
-export function parsePlan(input: unknown, pins: ReadonlyMap<string, string> = new Map()): { before: Snapshot; after: Snapshot } {
+export function parsePlan(input: unknown, pins: ReadonlyMap<string, string> = new Map()): { before: Snapshot; after: Snapshot; recorded?: Snapshot } {
   if (!isObj(input) || typeof input.format_version !== "string" || !input.format_version.startsWith("1.")) {
     throw new PlanError("Not a Terraform plan: expected `terraform show -json` output with format_version 1.x.");
   }
@@ -190,34 +244,48 @@ export function parsePlan(input: unknown, pins: ReadonlyMap<string, string> = ne
   const before: Snapshot = { side: "before", resources: new Map(), byId: new Map(), instancesOf: new Map(), ambiguous: new Map() };
   const after: Snapshot = { side: "after", resources: new Map(), byId: new Map(), instancesOf: new Map(), ambiguous: new Map() };
 
-  const changes = input.resource_changes.filter(isObj).toSorted((a, b) => cmp(String(a.address), String(b.address)));
-  for (const rc of changes) {
-    if (rc.mode !== "managed" || !isObj(rc.change)) continue;
+  const add = (snap: Snapshot, rc: Obj, values: unknown, unknown: unknown) => {
+    if (!isObj(values)) return;
     const address = String(rc.address);
-    const type = String(rc.type);
-    const actions = Array.isArray(rc.change.actions) ? rc.change.actions.map(String) : [];
     const base = stripKeys(address);
     // Module paths in references are relative to the module; configRefs already prefixed them.
-    const info = refs.get(base) ?? { refs: {}, fullRefs: {}, configured: new Set<string>(), otherRefs: new Set<string>() };
-    const sides: [Snapshot, unknown, unknown][] = [
-      [before, rc.change.before, false],
-      [after, rc.change.after, rc.change.after_unknown ?? false],
-    ];
-    for (const [snap, values, unknown] of sides) {
-      if (!isObj(values)) continue;
-      let pinned = info.refs;
-      for (const [key, instance] of pins) {
-        const [target, attr] = key.split("\u0000") as [string, string];
-        if (target === address) pinned = { ...pinned, [attr]: [instance] };
-      }
-      snap.resources.set(address, { address, type, values, unknown, refs: pinned, fullRefs: info.fullRefs, configured: info.configured, otherRefs: info.otherRefs, actions });
-      if (typeof values.id === "string") snap.byId.set(values.id, address);
-      const list = snap.instancesOf.get(base) ?? [];
-      list.push(address);
-      snap.instancesOf.set(base, list);
+    const info = refs.get(base) ?? { refs: {}, fullRefs: {}, configured: new Set<string>(), otherRefs: new Set<string>(), selectors: new Set<string>() };
+    let pinned = info.refs;
+    for (const [key, instance] of pins) {
+      const [target, attr] = key.split("\u0000") as [string, string];
+      if (target === address) pinned = { ...pinned, [attr]: [instance] };
     }
+    const actions = isObj(rc.change) && Array.isArray(rc.change.actions) ? rc.change.actions.map(String) : [];
+    snap.resources.set(address, { address, type: String(rc.type), values, unknown, refs: pinned, fullRefs: info.fullRefs, configured: info.configured, otherRefs: info.otherRefs, selectors: info.selectors, actions });
+    if (typeof values.id === "string") snap.byId.set(values.id, address);
+    const list = snap.instancesOf.get(base) ?? [];
+    list.push(address);
+    snap.instancesOf.set(base, list);
+  };
+
+  const managed = (list: unknown): Obj[] => (Array.isArray(list) ? list : []).filter((rc): rc is Obj => isObj(rc) && rc.mode === "managed" && isObj(rc.change)).toSorted((a, b) => cmp(String(a.address), String(b.address)));
+  const changes = managed(input.resource_changes);
+  for (const rc of changes) {
+    add(before, rc, (rc.change as Obj).before, false);
+    add(after, rc, (rc.change as Obj).after, (rc.change as Obj).after_unknown ?? false);
   }
-  return { before, after };
+
+  // The state Terraform saved before refresh: `before`, with each drifted resource as it
+  // was saved (docs/semantics/drift.md, ADR 0014). Only a plan with drift has one.
+  const drift = managed(input.resource_drift);
+  if (!drift.length) return { before, after };
+  const recorded: Snapshot = { side: "before", resources: new Map(), byId: new Map(), instancesOf: new Map(), ambiguous: new Map() };
+  // Keyed by address and deposed key: a plan can hold a current and a deposed object at
+  // one address. The saved model adds objects in the same order as the before model.
+  const keyOf = (rc: Obj) => `${String(rc.address)}\u0000${typeof rc.deposed === "string" ? rc.deposed : ""}`;
+  const saved = new Map(drift.map((rc) => [keyOf(rc), rc]));
+  for (const rc of changes) {
+    const d = saved.get(keyOf(rc));
+    saved.delete(keyOf(rc));
+    add(recorded, d ?? rc, ((d ?? rc).change as Obj).before, false);
+  }
+  for (const rc of saved.values()) add(recorded, rc, (rc.change as Obj).before, false);
+  return { before, after, recorded };
 }
 
 /** True when the value at `path` (or any parent) is unknown until apply. */
@@ -259,7 +327,12 @@ const refOrder = (r: Ref): string => (r.kind === "resource" ? `0${r.address}` : 
  * but only when the expression uses resources alone and the count matches.
  * Results are sorted by address, so both sides of a plan list them in the same order.
  */
-export function resolveRefs(snap: Snapshot, r: Resource, attr: string, targetType: string | string[]): Ref[] {
+/**
+ * `single`: the attribute holds one value, so several named resources are candidates for
+ * it. For a list, a selector (`var.c ? [a.id] : [b.id]`) picks some of the named
+ * resources, so the list is known only when it names exactly one.
+ */
+export function resolveRefs(snap: Snapshot, r: Resource, attr: string, targetType: string | string[], single = false): Ref[] {
   const value = r.values[attr];
   const fail = (reason: string): Ref[] => [{ kind: "unknown", reason }];
   if (!isUnknown(r, [attr])) {
@@ -274,14 +347,16 @@ export function resolveRefs(snap: Snapshot, r: Resource, attr: string, targetTyp
       } else unknownCount++;
     });
     if (!unknownCount) return known.toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
-    if (r.otherRefs.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
+    if (r.otherRefs.has(attr) && !r.selectors.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
     const knownAddresses = new Set(known.flatMap((k) => (k.kind === "resource" ? [stripKeys(k.address)] : [])));
     const rest = fromConfig(snap, r, attr, targetType).filter((x) => !(x.kind === "resource" && knownAddresses.has(stripKeys(x.address))));
     if (rest.length !== unknownCount || rest.some((x) => x.kind !== "resource")) return fail(`${r.address}: ${attr} has elements that are unknown until apply and cannot be matched to resources`);
     return [...known, ...rest].toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
   }
-  if (r.otherRefs.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
-  return fromConfig(snap, r, attr, targetType).toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
+  if (r.otherRefs.has(attr) && !r.selectors.has(attr)) return fail(`${r.address}: ${attr} uses values that are unknown until apply`);
+  const refs = fromConfig(snap, r, attr, targetType);
+  if (r.selectors.has(attr) && !single && refs.length !== 1) return fail(`${r.address}: ${attr} chooses among ${refs.length} resources when the plan is applied`);
+  return refs.toSorted((a, b) => cmp(refOrder(a), refOrder(b)));
 }
 
 // The resource part may end with an attribute (`aws_vpc.main.default_route_table_id`).
@@ -320,7 +395,12 @@ export function instanceOf(snap: Snapshot, t: string): string | undefined {
 /** Resolves an attribute through configuration references only. */
 export function fromConfig(snap: Snapshot, r: Resource, attr: string, targetType: string | string[]): Ref[] {
   const types = Array.isArray(targetType) ? targetType : [targetType];
-  const targets = (r.refs[attr] ?? []).filter((a) => types.includes(stripKeys(a).split(".").at(-2) ?? ""));
+  const typeOf = (a: string) => stripKeys(a).split(".").at(-2) ?? "";
+  // A selector chooses among the named resources; when one of them is another type
+  // (`var.x ? aws_subnet.a.id : aws_network_interface.e.subnet_id`), the choice may be it.
+  const other = r.selectors.has(attr) ? (r.refs[attr] ?? []).find((a) => !types.includes(typeOf(a))) : undefined;
+  if (other) return [{ kind: "unknown", reason: `${r.address}: ${attr} chooses between ${localize(r.address, other)} and other resources when the plan is applied` }];
+  const targets = (r.refs[attr] ?? []).filter((a) => types.includes(typeOf(a)));
   if (!targets.length) return [{ kind: "unknown", reason: `${r.address}: ${attr} is unknown until apply and has no resource reference` }];
   const refs = targets.map((ref): Ref => {
     const t = localize(r.address, ref);
@@ -338,7 +418,7 @@ export function fromConfig(snap: Snapshot, r: Resource, attr: string, targetType
 }
 
 export function resolveRef(snap: Snapshot, r: Resource, attr: string, targetType: string | string[]): Ref {
-  const refs = resolveRefs(snap, r, attr, targetType);
+  const refs = resolveRefs(snap, r, attr, targetType, true);
   if (refs.length === 1 && refs[0]?.kind === "resource") return refs[0];
   // The attribute holds one value, so it is one of the named resources. Record them: the
   // engine can try each one and decide when all agree.
@@ -350,3 +430,6 @@ export function resolveRef(snap: Snapshot, r: Resource, attr: string, targetType
   if (!refs.length) return { kind: "unknown", reason: `${r.address}: ${attr} is not set` };
   return { kind: "unknown", reason: `${r.address}: ${attr} refers to ${refs.length} resources` };
 }
+
+/** True when the attribute is empty, or unknown and not set in the configuration. */
+export const isNull = (r: Resource, attr: string): boolean => (isUnknown(r, [attr]) ? !r.configured.has(attr) : r.values[attr] === null || r.values[attr] === undefined || r.values[attr] === "");

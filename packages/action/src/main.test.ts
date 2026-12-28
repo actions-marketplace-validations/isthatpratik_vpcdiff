@@ -25,6 +25,16 @@ function env(vars: Record<string, string>, files: Record<string, string>, respon
     appendFile: (p, t) => {
       written[p] = (written[p] ?? "") + t;
     },
+    writeFile: (p, t) => {
+      written[p] = t;
+    },
+    readDir: (d) => {
+      const names = Object.keys(files).filter((p) => p.startsWith(`${d}/`) && !p.slice(d.length + 1).includes("/")).map((p) => p.slice(d.length + 1));
+      if (!names.length) throw new Error(`ENOENT: ${d}`);
+      return names;
+    },
+    realPath: (p) => p,
+    cwd: "/ws",
     fetch: (async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method ?? "GET", ...(typeof init?.body === "string" ? { body: init.body } : {}) });
       return responses.shift() ?? new Response("[]", { status: 200 });
@@ -38,11 +48,29 @@ const pr = { "/event.json": JSON.stringify({ pull_request: { number: 7 } }) };
 const prVars = { GITHUB_EVENT_PATH: "/event.json", GITHUB_REPOSITORY: "octo/repo", GITHUB_API_URL: "https://api.test", "INPUT_GITHUB-TOKEN": "t0ken" };
 
 describe("vpcdiff action", () => {
+  it("passes when the only failing path is waived, and marks it", async () => {
+    const waivers = JSON.stringify({ waivers: [{ path: "internet->aws_instance.db:tcp:5432", reason: "migration", owner: "@db", expires: "2999-01-01" }] });
+    const { e, written } = env({ INPUT_PLAN: "/plan.json", INPUT_COMMENT: "false", INPUT_WAIVERS: "/w.json" }, { "/plan.json": plan("sg-5432-opened"), "/w.json": waivers });
+    expect(await run(e)).toBe(0);
+    expect(written["/summary"]).toContain("(waived)");
+    expect(written["/output"]).toContain("result=pass");
+  });
+
+  it("writes SARIF that points at the resource block when asked", async () => {
+    const tf = readFileSync(join(import.meta.dirname, "../../../fixtures/sg-5432-opened/after/main.tf"), "utf8");
+    const { e, written } = env({ INPUT_PLAN: "/ws/plan.json", INPUT_COMMENT: "false", INPUT_SARIF: "out/vpcdiff.sarif", "INPUT_SOURCE-DIR": "infra" }, { "/ws/plan.json": plan("sg-5432-opened"), "/ws/infra/main.tf": tf });
+    expect(await run(e)).toBe(1);
+    const sarif = JSON.parse(written["/ws/out/vpcdiff.sarif"] ?? "{}") as { runs: { results: { ruleId: string; locations: { physicalLocation: { artifactLocation: { uri: string } } }[] }[] }[] };
+    const result = sarif.runs[0]?.results[0];
+    expect(result?.ruleId).toBe("VPCD001");
+    expect(result?.locations[0]?.physicalLocation.artifactLocation.uri).toBe("infra/main.tf");
+  });
+
   it("writes the summary and outputs, and fails on an added path", async () => {
     const { e, written, logs } = env({ INPUT_PLAN: "/plan.json", INPUT_COMMENT: "false" }, { "/plan.json": plan("sg-5432-opened") });
     expect(await run(e)).toBe(1);
     expect(written["/summary"]).toContain("internet → `aws_instance.db` | tcp/5432");
-    expect(written["/output"]).toBe("added=1\nremoved=0\nchanged=0\nunchanged=0\nunknown=0\n");
+    expect(written["/output"]).toBe("added=1\nremoved=0\nchanged=0\nunchanged=0\nunknown=0\nresult=fail\n");
     expect(logs.at(-1)).toMatch(/^::error::vpcdiff: the plan has reachability changes/);
   });
 

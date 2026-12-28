@@ -1,6 +1,10 @@
-import { analyze, MAX_PLAN_CHARS, PlanError, type Result } from "@vpcdiff/engine";
+import { resolve } from "node:path";
+import { analyze, ENGINE_VERSION, MAX_PLAN_CHARS, PlanError, type Result } from "@vpcdiff/engine";
 import { withoutControls } from "@vpcdiff/engine/explain";
-import { renderMarkdown, shouldFail, type FailOn } from "vpcdiff/render";
+import { exitCode, renderMarkdown, type FailOn } from "vpcdiff/render";
+import { renderSarif } from "vpcdiff/sarif";
+import { repoPath, sourceLocator } from "vpcdiff/source";
+import { parseWaivers, type Waivers } from "vpcdiff/waivers";
 
 /** Hidden marker that identifies the comment this action owns. */
 export const MARKER = "<!-- vpcdiff-action -->";
@@ -10,6 +14,11 @@ export interface Env {
   vars: Record<string, string | undefined>;
   readFile: (path: string) => string;
   appendFile: (path: string, text: string) => void;
+  writeFile: (path: string, text: string) => void;
+  readDir: (path: string) => string[];
+  realPath: (path: string) => string;
+  /** The workspace root, where the repository is checked out. */
+  cwd: string;
   fetch: typeof fetch;
   log: (line: string) => void;
 }
@@ -21,6 +30,11 @@ const input = (env: Env, name: string, fallback = "") => (env.vars[`INPUT_${name
 
 /** Escapes text for a workflow command message. */
 const escape = (s: string) => s.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+
+function setOutput(env: Env, name: string, value: string): void {
+  const file = env.vars.GITHUB_OUTPUT;
+  if (file) env.appendFile(file, `${name}=${value}\n`);
+}
 
 function setOutputs(env: Env, result: Result): void {
   const file = env.vars.GITHUB_OUTPUT;
@@ -96,18 +110,38 @@ export async function run(env: Env): Promise<number> {
     return 2;
   }
   let result: Result;
+  let planJson: unknown;
   try {
     const text = env.readFile(planPath);
     if (text.length > MAX_PLAN_CHARS) throw new PlanError(`the plan is larger than ${MAX_PLAN_CHARS / 1024 / 1024} MB`);
-    result = withoutControls(analyze(JSON.parse(text)));
+    planJson = JSON.parse(text);
+    result = withoutControls(analyze(planJson, { egress: input(env, "egress", "false") === "true" }));
   } catch (e) {
     const why = e instanceof SyntaxError ? "the file is not valid JSON" : e instanceof PlanError ? e.message : (e as Error).message;
     env.log(`::error::${escape(`vpcdiff: ${planPath}: ${why}`)}`);
     return 2;
   }
-  const markdown = renderMarkdown(result, { all: input(env, "all", "false") === "true" });
+  let waivers: Waivers | undefined;
+  const waiversPath = input(env, "waivers");
+  if (waiversPath) {
+    try {
+      waivers = parseWaivers(env.readFile(waiversPath), new Date().toISOString().slice(0, 10));
+    } catch (e) {
+      env.log(`::error::${escape(`vpcdiff: ${waiversPath}: ${(e as Error).message}`)}`);
+      return 2;
+    }
+    for (const w of waivers.expired) env.log(`::warning::${escape(`vpcdiff: the waiver for ${w.path} (${w.owner}) expired on ${w.expires}; it no longer applies.`)}`);
+  }
+  const markdown = renderMarkdown(result, { all: input(env, "all", "false") === "true", waivers });
   if (env.vars.GITHUB_STEP_SUMMARY) env.appendFile(env.vars.GITHUB_STEP_SUMMARY, markdown);
   setOutputs(env, result);
+  const sarifPath = input(env, "sarif");
+  if (sarifPath) {
+    const root = env.cwd;
+    const locate = sourceLocator(planJson, { root, dir: resolve(root, input(env, "source-dir", ".")) }, env);
+    env.writeFile(resolve(root, sarifPath), renderSarif(result, { version: ENGINE_VERSION, planUri: repoPath(root, resolve(root, planPath)), locate, waivers }));
+    env.log(`vpcdiff: wrote SARIF to ${sarifPath}.`);
+  }
   if (input(env, "comment", "true") === "true") {
     try {
       await comment(env, markdown);
@@ -117,8 +151,14 @@ export async function run(env: Env): Promise<number> {
   }
   const s = result.summary;
   env.log(`vpcdiff: ${s.added} added, ${s.removed} removed, ${s.changed} changed, ${s.unknown} unknown, ${s.unchanged} unchanged`);
-  if (shouldFail(result, failOn)) {
+  const code = exitCode(result, failOn, waivers);
+  setOutput(env, "result", code === 1 ? "fail" : code === 3 ? "undecided" : "pass");
+  if (code === 1) {
     env.log(`::error::${escape(`vpcdiff: the plan has reachability changes at or above fail-on=${failOn}. See the job summary.`)}`);
+    return 1;
+  }
+  if (code === 3) {
+    env.log(`::error::${escape(`vpcdiff: the plan has paths at or above fail-on=${failOn} that vpcdiff cannot decide. Review them by hand; see the job summary.`)}`);
     return 1;
   }
   return 0;

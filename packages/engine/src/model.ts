@@ -2,7 +2,7 @@ import { ALL_IPV4, ALL_PORTS, cidrPrefixLength, cidrToSet, fromRanges, type Inte
 import { cidr6ToSet, fromRanges6, IPV6_MAX, prefixLength6, type Set6 } from "./intervals6.js";
 
 const IPV6_ALL: Set6 = [[0n, IPV6_MAX]];
-import { cmp, fromConfig, hasUnknown, instanceOf, isObj, isUnknown, localize, resolveRef, resolveRefs, type Obj, type Ref, type Resource, type Snapshot } from "./plan.js";
+import { cmp, fromConfig, hasUnknown, instanceOf, isNull, isObj, isUnknown, localize, resolveRef, resolveRefs, type Obj, type Ref, type Resource, type Snapshot } from "./plan.js";
 
 export type Known<T> = { ok: true; value: T } | { ok: false; reason: string };
 const known = <T>(value: T): Known<T> => ({ ok: true, value });
@@ -66,7 +66,7 @@ export type RouteTarget =
   /** `tgw`: for a route to a transit gateway, the aws_ec2_transit_gateway it names. */
   | { kind: "other"; text: string; tgw?: Known<string> }
   /** A target that never carries traffic back to the internet: NAT gateway, peering, blackhole. */
-  | { kind: "drop"; text: string; why: string; peering?: Known<string> }
+  | { kind: "drop"; text: string; why: string; peering?: Known<string>; nat?: Known<string> }
   | { kind: "unknown"; reason: string };
 
 export interface Route {
@@ -144,6 +144,20 @@ export interface Vpc {
   via?: string[];
 }
 
+/** A NAT gateway, for paths to the internet (docs/semantics/egress.md). */
+export interface NatGateway {
+  address: string;
+  /** "public" (the default) or "private". */
+  connectivity: Known<string>;
+  /** Why the NAT gateway has no Elastic IP, or undefined when it has one. */
+  noEip: Known<string | undefined>;
+  subnet: Known<string>;
+  subnetCidr: Known<IntervalSet>;
+  vpc: Known<Vpc>;
+  nacl: Known<Nacl>;
+  routeTable: Known<RouteTable>;
+}
+
 export interface Endpoint {
   address: string;
   type: string;
@@ -161,6 +175,8 @@ export interface Endpoint {
   az?: Known<string>;
   /** Transit gateways in the plan, for paths between VPCs. */
   transit?: Known<Transit>;
+  /** NAT gateways in the plan, by address, for paths to the internet. */
+  nats?: Map<string, NatGateway>;
   /** For endpoints with several possible subnets: why placements can differ. */
   placement?: string;
   via?: string[];
@@ -239,6 +255,11 @@ function azOf(s: Resource): Known<string> {
 /** Resource type from an address such as `module.a.aws_vpc.main[0]`. */
 export const typeOf = (address: string): string => address.replace(/\[[^\]]*\]/g, "").split(".").at(-2) ?? "";
 
+/** The subnets an association can name when its subnet_id is one of several instances. */
+const subnetChoice = (refs: Ref[]): string[] => {
+  if (refs.length === 1 && refs[0]?.kind === "unknown" && refs[0].candidates) return refs[0].candidates;
+  return refs.length > 1 && refs.every((r) => r.kind === "resource") ? refs.map((r) => (r as { address: string }).address).toSorted(cmp) : [];
+};
 const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
 const num = (v: unknown): number | undefined => (typeof v === "number" ? v : typeof v === "string" && /^-?\d+$/.test(v) ? Number(v) : undefined);
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
@@ -247,7 +268,6 @@ const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
  * the configuration sets it; otherwise the provider computes it (for example
  * `aws_eip.network_interface` after an instance association).
  */
-const isNull = (r: Resource, attr: string) => (isUnknown(r, [attr]) ? !r.configured.has(attr) : r.values[attr] === null || r.values[attr] === undefined || r.values[attr] === "");
 
 export function normalizeProtocol(p: unknown): RuleProtocol {
   const s = String(p).toLowerCase();
@@ -339,7 +359,14 @@ export class ModelBuilder {
   /** Unmodeled resources whose target cannot be resolved: they may change anything of their kind. */
   private readonly touchesAnything: Resource[] = [];
 
-  constructor(private readonly snap: Snapshot) {
+  /**
+   * `egress`: resolve NAT gateways for paths to the internet. Off, the model reads nothing
+   * about them, so a run without egress is the same as before ADR 0013 (no new ambiguity keys).
+   */
+  constructor(
+    private readonly snap: Snapshot,
+    private readonly opts: { egress?: boolean } = {},
+  ) {
     this.indexRuleResources();
     for (const r of snap.resources.values()) {
       if (!UNMODELED.has(r.type)) continue;
@@ -379,7 +406,7 @@ export class ModelBuilder {
     const ref: Ref = resolveRef(this.snap, r, attr, type);
     if (ref.kind === "resource") return known(ref.address);
     if (ref.kind === "external") return unknown(`${r.address}: ${attr} = ${ref.id} is not managed in this plan`);
-    return unknown(ref.reason);
+    return attr === "vpc_id" ? this.linkedVpc(r, ref.reason) : unknown(ref.reason);
   }
 
   /** Like refTo, but a known ID outside the plan is `null` (it cannot point at a modeled object). */
@@ -388,7 +415,130 @@ export class ModelBuilder {
     const ref: Ref = resolveRef(this.snap, r, attr, type);
     if (ref.kind === "resource") return known(ref.address);
     if (ref.kind === "external") return known(null);
-    return unknown(ref.reason);
+    return attr === "vpc_id" ? this.linkedVpc(r, ref.reason) : unknown(ref.reason);
+  }
+
+  /** Groups of resources that AWS requires to be in one VPC, with the VPCs they name. Built on first use. */
+  private vpcLinks?: { find: (a: string) => string; vpcs: Map<string, Set<string>> };
+
+  /**
+   * The VPC of `r` when its own `vpc_id` is unknown, from the resources linked to it
+   * (issue #192, docs/semantics/terraform-plan-json.md "A VPC from linked resources").
+   */
+  private linkedVpc(r: Resource, reason: string): Known<string> {
+    this.vpcLinks ??= this.buildVpcLinks();
+    const vpcs = [...(this.vpcLinks.vpcs.get(this.vpcLinks.find(r.address)) ?? [])].toSorted(cmp);
+    if (!vpcs.length) return unknown(reason);
+    const name = (v: string) => (v.startsWith("external:") ? v.slice("external:".length) : v);
+    if (vpcs.length > 1) return unknown(`${reason}; resources that AWS requires to be in one VPC with it are in different VPCs (${vpcs.map(name).join(", ")}), so the plan cannot apply`);
+    const v = vpcs[0] as string;
+    if (v.startsWith("external:")) return unknown(`${reason}; resources linked to it are in ${name(v)}, which is not managed in this plan`);
+    return known(v);
+  }
+
+  private buildVpcLinks(): { find: (a: string) => string; vpcs: Map<string, Set<string>> } {
+    const parent = new Map<string, string>();
+    const find = (a: string): string => {
+      let x = a;
+      while (parent.has(x) && parent.get(x) !== x) x = parent.get(x) as string;
+      return x;
+    };
+    const link = (a: string, b: string) => {
+      for (const x of [a, b]) if (!parent.has(x)) parent.set(x, x);
+      const [ra, rb] = [find(a), find(b)];
+      if (ra !== rb) parent.set(cmp(ra, rb) < 0 ? rb : ra, cmp(ra, rb) < 0 ? ra : rb);
+    };
+    // One resource for a single-value attribute; a link whose end is not one resource is not used.
+    const one = (r: Resource, attr: string, types: string[]): string | undefined => {
+      const refs = resolveRefs(this.snap, r, attr, types);
+      return refs.length === 1 && refs[0]?.kind === "resource" ? refs[0].address : undefined;
+    };
+    const IGW = ["aws_internet_gateway"];
+
+    // "Associates a subnet in your VPC or an internet gateway or virtual private gateway
+    // attached to your VPC with a route table in your VPC."
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_AssociateRouteTable.html
+    const groups = new Map<string, { subnets: string[]; tables: (string | undefined)[] }>();
+    const single = new Set<string>();
+    for (const a of this.ofType("aws_route_table_association")) {
+      const rt = one(a, "route_table_id", ["aws_route_table"]);
+      const choice = subnetChoice(resolveRefs(this.snap, a, "subnet_id", ["aws_subnet"], true));
+      if (choice.length > 1) {
+        const g = groups.get(choice.join("\u0000")) ?? { subnets: choice, tables: [] };
+        g.tables.push(rt);
+        groups.set(choice.join("\u0000"), g);
+        continue;
+      }
+      const subnet = one(a, "subnet_id", ["aws_subnet"]);
+      if (subnet) single.add(subnet);
+      const end = subnet ?? one(a, "gateway_id", IGW);
+      if (rt && end) link(rt, end);
+    }
+    // N associations that each name one of the same N subnets name every one of them once
+    // ("A subnet can only be associated with one route table at a time"), so one route
+    // table named by all of them is in the VPC of every one of those subnets.
+    // https://docs.aws.amazon.com/vpc/latest/userguide/RouteTables.html
+    for (const g of groups.values()) {
+      const rt = g.tables[0];
+      if (rt && g.tables.length === g.subnets.length && g.tables.every((t) => t === rt) && !g.subnets.some((x) => single.has(x))) for (const x of g.subnets) link(rt, x);
+    }
+    // GatewayId: "The ID of an internet gateway or virtual private gateway attached to your VPC."
+    // https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateRoute.html
+    for (const x of this.ofType("aws_route")) {
+      const rt = one(x, "route_table_id", ["aws_route_table"]);
+      const gw = one(x, "gateway_id", IGW);
+      if (rt && gw) link(rt, gw);
+    }
+    for (const t of this.ofType("aws_route_table")) {
+      // Every internet gateway that a route block names is attached to the table's VPC,
+      // so the merged references of all route blocks are enough.
+      const gws = new Set<string>();
+      for (const route of arr(t.values.route)) {
+        const id = isObj(route) ? str(route.gateway_id) : undefined;
+        const a = id ? this.snap.byId.get(id) : undefined;
+        if (a && this.get(a)?.type === "aws_internet_gateway") gws.add(a);
+      }
+      // References count only when the route blocks name nothing else (no variables, no dynamic blocks).
+      for (const ref of t.otherRefs.has("route") ? [] : (t.refs.route ?? [])) {
+        const a = instanceOf(this.snap, localize(t.address, ref));
+        if (a && this.get(a)?.type === "aws_internet_gateway") gws.add(a);
+      }
+      for (const g of gws) link(t.address, g);
+    }
+    // An instance's security groups are in its subnet's VPC, except a group associated with
+    // other VPCs. Only a group created by this plan and named by no association here, or a
+    // default group ("You cannot associate a default security group with another VPC"), is used.
+    // https://docs.aws.amazon.com/vpc/latest/userguide/security-group-assoc.html
+    const shared = new Set<string>();
+    let sharedUnknown = false;
+    for (const a of this.ofType("aws_vpc_security_group_vpc_association")) {
+      const refs = resolveRefs(this.snap, a, "security_group_id", ["aws_security_group"]);
+      for (const ref of refs) if (ref.kind === "resource") shared.add(ref.address);
+      if (!refs.length || refs.some((ref) => ref.kind !== "resource")) sharedUnknown = true;
+    }
+    for (const i of this.ofType("aws_instance")) {
+      const subnet = one(i, "subnet_id", ["aws_subnet"]);
+      if (!subnet) continue;
+      for (const ref of resolveRefs(this.snap, i, "vpc_security_group_ids", ["aws_security_group", "aws_default_security_group"])) {
+        if (ref.kind !== "resource") continue;
+        const g = this.get(ref.address);
+        if (g?.type === "aws_default_security_group" || (g?.actions.includes("create") && !sharedUnknown && !shared.has(g.address))) link(subnet, ref.address);
+      }
+    }
+
+    // The VPCs that the linked resources name by their own vpc_id.
+    const vpcs = new Map<string, Set<string>>();
+    for (const a of [...parent.keys()].toSorted(cmp)) {
+      const r = this.get(a);
+      if (!r) continue;
+      const refs = resolveRefs(this.snap, r, "vpc_id", ["aws_vpc"]);
+      const ref = refs.length === 1 ? refs[0] : undefined;
+      const v = ref?.kind === "resource" ? ref.address : ref?.kind === "external" ? `external:${ref.id}` : undefined;
+      if (!v) continue;
+      const root = find(a);
+      vpcs.set(root, (vpcs.get(root) ?? new Set()).add(v));
+    }
+    return { find, vpcs };
   }
 
   /**
@@ -401,14 +551,20 @@ export class ModelBuilder {
     if (isNull(r, attr)) return known(null);
     const v = r.values[attr];
     if (!isUnknown(r, [attr]) && typeof v === "string") return this.keyOfId(v, normalize);
-    if (r.otherRefs.has(attr)) return unknown(`${r.address}: ${attr} uses values that are unknown until apply`);
+    if (r.otherRefs.has(attr) && !r.selectors.has(attr)) return unknown(`${r.address}: ${attr} uses values that are unknown until apply`);
     const bases = new Map<string, string | undefined>();
     for (const ref of r.fullRefs[attr] ?? []) {
       const m = /^(.*?aws_\w+\.[\w-]+(?:\[[^\]]+\])?)(?:\.(\w+))?$/.exec(localize(r.address, ref));
       if (!m) continue;
       const base = m[1] as string;
+      // Two attributes of one resource (`default_route_table_id` or `main_route_table_id`): either can be the value.
+      if (m[2] && bases.get(base) && bases.get(base) !== m[2]) return unknown(`${r.address}: ${attr} can be ${base}.${bases.get(base) as string} or ${base}.${m[2]}`);
       if (m[2] || !bases.has(base)) bases.set(base, m[2] ?? bases.get(base));
     }
+    // Terraform lists the bare resource (`aws_security_group.this`) beside an indexed
+    // reference to it (`aws_security_group.this[0].id`); the indexed one is more specific.
+    // With a selector (`private[count.index]`), the bare name can be the dynamic index, not the companion.
+    if (!r.selectors.has(attr)) for (const b of [...bases.keys()]) if (!b.endsWith("]") && [...bases.keys()].some((o) => o.startsWith(`${b}[`))) bases.delete(b);
     if (bases.size !== 1) return unknown(`${r.address}: ${attr} is unknown until apply and cannot be matched to one resource`);
     const [base, part] = [...bases.entries()][0] as [string, string | undefined];
     const address = instanceOf(this.snap, base);
@@ -740,7 +896,7 @@ export class ModelBuilder {
     const t = typeOf(gw.value);
     if (t === "aws_internet_gateway") return { kind: "igw", address: gw.value };
     // Older configurations put a NAT gateway ID in gateway_id.
-    if (t === "aws_nat_gateway") return dropOf("nat_gateway_id") as RouteTarget;
+    if (t === "aws_nat_gateway") return { ...(dropOf("nat_gateway_id") as Extract<RouteTarget, { kind: "drop" }>), ...(this.opts.egress ? { nat: known(gw.value) } : {}) };
     return { kind: "other", text: t.replace(/^aws_/, "").replaceAll("_", " ") };
   }
 
@@ -784,6 +940,11 @@ export class ModelBuilder {
       if (other === "vpc_peering_connection_id" && target.kind === "drop") {
         const id = r.values.vpc_peering_connection_id;
         target = { ...target, peering: !isUnknown(r, ["vpc_peering_connection_id"]) && typeof id === "string" ? this.peeringById(r, id) : this.refTo(r, "vpc_peering_connection_id", "aws_vpc_peering_connection") };
+      }
+      if (other === "nat_gateway_id" && target.kind === "drop" && this.opts.egress) {
+        const id = r.values.nat_gateway_id;
+        const byId = !isUnknown(r, ["nat_gateway_id"]) && typeof id === "string" ? this.snap.byId.get(id) : undefined;
+        target = { ...target, nat: byId ? known(byId) : !isUnknown(r, ["nat_gateway_id"]) && typeof id === "string" ? unknown(`${r.address}: NAT gateway ${id} is not in this plan`) : this.refTo(r, "nat_gateway_id", "aws_nat_gateway") };
       }
       if (other === "transit_gateway_id" && target.kind === "other") {
         const id = r.values.transit_gateway_id;
@@ -1111,6 +1272,13 @@ export class ModelBuilder {
       if (str(raw[key]) || isUnknown(r, [...path, key])) {
         const d = dropOf(key);
         if (d?.kind === "drop" && key === "vpc_peering_connection_id") return { ...d, peering: this.inlinePeering(r, raw, path) };
+        if (d?.kind === "drop" && key === "nat_gateway_id" && this.opts.egress) {
+          const id = raw.nat_gateway_id;
+          const byId = !isUnknown(r, [...path, "nat_gateway_id"]) && typeof id === "string" ? this.snap.byId.get(id) : undefined;
+          const refs = r.otherRefs.has("route") ? [] : fromConfig(this.snap, r, "route", "aws_nat_gateway");
+          const nat = byId ? known(byId) : typeof id === "string" && !isUnknown(r, [...path, "nat_gateway_id"]) ? unknown<string>(`${r.address}: NAT gateway ${id} is not in this plan`) : refs.length === 1 && refs[0]?.kind === "resource" ? known(refs[0].address) : unknown<string>(`${r.address}: the NAT gateway of a route is unknown until apply`);
+          return { ...d, nat };
+        }
         if (key === "transit_gateway_id") {
           const id = raw.transit_gateway_id;
           const refs = r.otherRefs.has("route") ? [] : fromConfig(this.snap, r, "route", "aws_ec2_transit_gateway");
@@ -1468,15 +1636,44 @@ export class ModelBuilder {
   subnetRouteTable(subnet: string, vpc: Vpc): Known<RouteTable> {
     const assoc = new Set<Key>();
     const assocVia: string[] = [];
+    const named = new Set<string>();
+    // Associations whose subnet is one of several (`element(aws_subnet.public[*].id, count.index)`), by candidate set.
+    const groups = new Map<string, { subnets: string[]; members: Resource[] }>();
     for (const a of this.ofType("aws_route_table_association")) {
+      const choice = isNull(a, "subnet_id") ? [] : subnetChoice(resolveRefs(this.snap, a, "subnet_id", "aws_subnet", true));
+      if (choice.length > 1) {
+        const key = choice.join("\u0000");
+        const g = groups.get(key) ?? { subnets: choice, members: [] };
+        g.members.push(a);
+        groups.set(key, g);
+        continue;
+      }
       const s = this.optionalRefTo(a, "subnet_id", "aws_subnet");
       if (!s.ok) return unknown(s.reason);
+      if (s.value) named.add(s.value);
       if (s.value !== subnet) continue;
       const t = this.target(a, "route_table_id");
       if (!t.ok) return unknown(t.reason);
       if (t.value === null) return unknown(`${a.address}: route table is not in this plan`);
       assoc.add(t.value);
       assocVia.push(a.address);
+    }
+    for (const g of [...groups.values()].filter((x) => x.subnets.includes(subnet))) {
+      // A subnet has one route table association at a time, so N associations that each
+      // name one of the same N subnets name every one of them once. When they all name one
+      // route table, each of the N subnets uses it.
+      // "A subnet can only be associated with one route table at a time"
+      // https://docs.aws.amazon.com/vpc/latest/userguide/RouteTables.html
+      const tables = g.members.map((a) => this.target(a, "route_table_id"));
+      const first = tables[0];
+      const same = first?.ok && first.value !== null && tables.every((t) => t.ok && t.value === first.value);
+      if (g.members.length !== g.subnets.length || !same || g.subnets.some((x) => named.has(x))) {
+        // Fall back to trying each candidate (the ambiguous-instance rerun).
+        for (const a of g.members) this.optionalRefTo(a, "subnet_id", "aws_subnet");
+        return unknown(`${subnet}: ${g.members.length} route table associations (${g.members.map((a) => a.address).join(", ")}) each name one of ${g.subnets.length} subnets, and the plan does not say which`);
+      }
+      assoc.add(first.value as Key);
+      assocVia.push(...g.members.map((a) => a.address));
     }
     if (assoc.size > 1) return unknown(`${subnet} has ${assoc.size} route table associations`);
     const explicit = [...assoc][0];
@@ -1506,6 +1703,52 @@ export class ModelBuilder {
     ];
   }
 
+  private natCache: Map<string, NatGateway> | undefined;
+
+  /**
+   * Every aws_nat_gateway in the plan. "You create a public NAT gateway in a public subnet
+   * and must associate an Elastic IP address with the NAT gateway at creation."
+   * https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html
+   */
+  private natGateways(): Map<string, NatGateway> {
+    if (this.natCache) return this.natCache;
+    const out = new Map<string, NatGateway>();
+    for (const r of this.ofType("aws_nat_gateway").toSorted((a, b) => cmp(a.address, b.address))) {
+      const connectivity: Known<string> = isUnknown(r, ["connectivity_type"]) ? unknown(`${r.address}: connectivity_type is unknown until apply`) : known(str(r.values.connectivity_type) ?? "public");
+      const noEip: Known<string | undefined> = !isNull(r, "allocation_id") ? known(undefined) : known(`${r.address} has no Elastic IP (allocation_id)`);
+      const fail = (why: string): NatGateway => ({ address: r.address, connectivity, noEip, subnet: unknown(why), subnetCidr: unknown(why), vpc: unknown(why), nacl: unknown(why), routeTable: unknown(why) });
+      // Regional NAT gateways have no subnet; they are not modeled yet (docs/semantics/egress.md).
+      if (r.values.availability_mode === "regional") {
+        out.set(r.address, fail(`${r.address} is a regional NAT gateway, which is not modeled yet`));
+        continue;
+      }
+      if (isNull(r, "subnet_id")) {
+        out.set(r.address, fail(`${r.address} has no subnet`));
+        continue;
+      }
+      const sub = this.refTo(r, "subnet_id", "aws_subnet");
+      const s = sub.ok ? this.get(sub.value) : undefined;
+      if (!sub.ok || !s) {
+        out.set(r.address, fail(sub.ok ? `${sub.value} is not in this plan` : sub.reason));
+        continue;
+      }
+      const vpcRef = this.refTo(s, "vpc_id", "aws_vpc");
+      const vpc = vpcRef.ok ? this.vpc(vpcRef.value) : unknown<Vpc>(vpcRef.reason);
+      out.set(r.address, {
+        address: r.address,
+        connectivity,
+        noEip,
+        subnet: known(s.address),
+        subnetCidr: subnetCidrOf(s),
+        vpc,
+        nacl: vpcRef.ok ? this.subnetNacl(s.address, vpcRef.value) : unknown(vpcRef.reason),
+        routeTable: vpc.ok ? this.subnetRouteTable(s.address, vpc.value) : unknown(vpc.reason),
+      });
+    }
+    this.natCache = out;
+    return out;
+  }
+
   private fail(r: Resource, reason: string): Endpoint {
     return { address: r.address, type: r.type, vpc: unknown(reason), subnet: unknown(reason), subnetCidr: unknown(reason), publicIp: unknown(reason), securityGroups: unknown(reason), nacl: unknown(reason), routeTable: unknown(reason) };
   }
@@ -1531,6 +1774,7 @@ export class ModelBuilder {
       routeTable: this.subnetRouteTable(subnet, vpc.value),
       az: azOf(s),
       transit: this.transit(),
+      ...(this.opts.egress ? { nats: this.natGateways() } : {}),
       ...(placement ? { placement } : {}),
       via,
     };
